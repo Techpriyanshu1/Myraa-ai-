@@ -1,6 +1,8 @@
 package com.example.webbuilder
 
 import android.content.Context
+import android.util.Base64
+import com.example.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -102,6 +104,43 @@ class WebsiteBuilderManager(private val context: Context) {
     }
 
     companion object {
+        @Volatile
+        private var cachedFaviconDataUri: String? = null
+
+        fun getFaviconDataUri(context: Context): String {
+            cachedFaviconDataUri?.let { return it }
+            return try {
+                val bytes = context.resources.openRawResource(R.raw.myraa_favicon).use { it.readBytes() }
+                val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                "data:image/png;base64,$encoded".also { cachedFaviconDataUri = it }
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        fun injectFaviconIfMissing(html: String, context: Context?): String {
+            if (context == null) return html
+            if (html.contains("rel=\"icon\"", ignoreCase = true) ||
+                html.contains("rel='icon'", ignoreCase = true)
+            ) {
+                return html
+            }
+            val uri = getFaviconDataUri(context)
+            if (uri.isBlank()) return html
+            val linkTags = "  <link rel=\"icon\" type=\"image/png\" sizes=\"64x64\" href=\"$uri\" />\n" +
+                "  <link rel=\"apple-touch-icon\" href=\"$uri\" />"
+            val closeHeadIdx = html.indexOf("</head>", ignoreCase = true)
+            if (closeHeadIdx >= 0) {
+                return html.substring(0, closeHeadIdx) + linkTags + "\n" + html.substring(closeHeadIdx)
+            }
+            val openHeadMatch = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(html)
+            if (openHeadMatch != null) {
+                val insertAt = openHeadMatch.range.last + 1
+                return html.substring(0, insertAt) + "\n" + linkTags + html.substring(insertAt)
+            }
+            return "$linkTags\n$html"
+        }
+
         fun deriveTitleFromPrompt(prompt: String): String {
             val clean = prompt.trim()
                 .replace(Regex("^(build|create|make|design|generate|banao)\\s+(a|an|ek)?\\s*", RegexOption.IGNORE_CASE), "")
@@ -129,12 +168,12 @@ class WebsiteBuilderManager(private val context: Context) {
             return s.substring(start).trim()
         }
 
-        fun buildStarterTemplate(prompt: String): String {
+        fun buildStarterTemplate(prompt: String, context: Context? = null): String {
             val safeTitle = deriveTitleFromPrompt(prompt)
                 .replace("<", "&lt;").replace(">", "&gt;")
             val safeDesc = prompt.trim()
                 .replace("<", "&lt;").replace(">", "&gt;")
-            return """
+            val baseHtml = """
                 <!DOCTYPE html>
                 <html lang="en">
                 <head>
@@ -172,6 +211,7 @@ class WebsiteBuilderManager(private val context: Context) {
                 </body>
                 </html>
             """.trimIndent()
+            return injectFaviconIfMissing(baseHtml, context)
         }
     }
 }

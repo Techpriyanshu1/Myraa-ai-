@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.MyraaConstants
 import com.example.ui.components.AnimatedAiOrb
+import com.example.ui.components.MyraaBrandIcon
 import com.example.ui.theme.AuroraEmerald
 import com.example.ui.theme.CardGlowBorder
 import com.example.ui.theme.CyanPrimary
@@ -88,10 +89,16 @@ fun WelcomeScreen(
             ) {
                 Spacer(modifier = Modifier.height(16.dp))
 
-                AnimatedAiOrb(
-                    companionState = CompanionState.IDLE,
-                    size = 220.dp
-                )
+                Box(contentAlignment = Alignment.Center) {
+                    AnimatedAiOrb(
+                        companionState = CompanionState.IDLE,
+                        size = 220.dp
+                    )
+                    MyraaBrandIcon(
+                        size = 136.dp,
+                        testTag = "welcome_myraa_icon"
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(24.dp))
 

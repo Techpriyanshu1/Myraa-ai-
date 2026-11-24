@@ -8,6 +8,11 @@ import android.util.Log
 import com.example.agents.AgentFleetManager
 import com.example.agents.InitializationPreflightReport
 import com.example.agents.InitializationVerifier
+import com.example.assistant.AssistantPersona
+import com.example.assistant.ConversationTurn
+import com.example.assistant.SharedTaskContext
+import com.example.assistant.TtsDiagnosticState
+import com.example.assistant.VoiceRouteMatch
 import com.example.automation.ActionSecurityPolicy
 import com.example.automation.DeviceActionExecutor
 import com.example.automation.ExecutionResult
@@ -29,8 +34,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -38,13 +42,20 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import java.util.UUID
 
 /**
- * Persistent application-level orchestrator for MYRAA AI's voice, Gemini reasoning,
- * AI TTS playback, and device automation pipeline.
+ * Persistent application-level orchestrator for the unified MYRAA AI + JARVIS Dual Assistant System.
  *
- * Lives beyond Activity/Composable lifecycles so Voice Mode, Continuous Listening,
- * and Screen Share automation remain active when the user switches to YouTube or other apps.
+ * Architecture guarantees:
+ * 1. ONE SHARED AI BRAIN: Both MYRAA and JARVIS share identical conversation history,
+ *    shared ongoing task state, Memory Core, permissions, and Gemini reasoning engine.
+ * 2. Official Gemini Streaming TTS (`gemini-3.8-flash-lite-tts` / `gemini-3.8-flash-tts`)
+ *    with lip-sync `speechAmplitude`, live diagnostics, and zero fake/native TTS fallback.
+ * 3. On-device standby wake-word `"Hey Myraa"` & bilingual voice assistant switching
+ *    with strict TTS echo suppression so assistants never trigger on their own speech.
  */
 class MyraaSessionCoordinator private constructor(context: Context) {
 
@@ -67,10 +78,40 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         }
     )
 
+    val wakeWordManager: WakeWordManager = WakeWordManager(
+        context = appContext,
+        onWakeRouteDetected = { route, transcript ->
+            handleStandbyWakeRoute(route, transcript)
+        }
+    )
+
     val companionState: StateFlow<CompanionState> = voiceManager.companionState
     val rmsLevel: StateFlow<Float> = voiceManager.rmsLevel
     val liveVoiceStatus: StateFlow<String> = voiceManager.lastRecognizedText
     val voiceError: StateFlow<String?> = voiceManager.errorMessage
+    val speechAmplitude: StateFlow<Float> = elevenLabsClient.speechAmplitude
+    val ttsDiagnostics: StateFlow<TtsDiagnosticState> = elevenLabsClient.diagnosticState
+    val isListeningForWakeWord: StateFlow<Boolean> = wakeWordManager.isListeningStandby
+    val wakeWordStatus: StateFlow<String> = wakeWordManager.standbyStatus
+    val isWakeRecognizerAvailable: StateFlow<Boolean> = wakeWordManager.isAvailableOnDevice
+
+    private val _activeAssistant = MutableStateFlow(prefs.getActiveAssistant())
+    val activeAssistant: StateFlow<AssistantPersona> = _activeAssistant.asStateFlow()
+
+    private val _assistantSwitchBanner = MutableStateFlow<String?>(null)
+    val assistantSwitchBanner: StateFlow<String?> = _assistantSwitchBanner.asStateFlow()
+
+    private val _conversationHistory = MutableStateFlow<List<ConversationTurn>>(emptyList())
+    val conversationHistory: StateFlow<List<ConversationTurn>> = _conversationHistory.asStateFlow()
+
+    private val _sharedTaskContext = MutableStateFlow(SharedTaskContext())
+    val sharedTaskContext: StateFlow<SharedTaskContext> = _sharedTaskContext.asStateFlow()
+
+    private val _isTtsMuted = MutableStateFlow(prefs.isTtsMuted())
+    val isTtsMuted: StateFlow<Boolean> = _isTtsMuted.asStateFlow()
+
+    private val _isWakeWordEnabled = MutableStateFlow(prefs.isWakeWordEnabled())
+    val isWakeWordEnabled: StateFlow<Boolean> = _isWakeWordEnabled.asStateFlow()
 
     private val _isSessionActive = MutableStateFlow(false)
     val isSessionActive: StateFlow<Boolean> = _isSessionActive.asStateFlow()
@@ -85,7 +126,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
     val currentSpeechTranscript: StateFlow<String> = _currentSpeechTranscript.asStateFlow()
 
     private val _currentAiReply = MutableStateFlow(
-        "Namaste! Main MYRAA AI hoon. Mic button dabakar seedhe apni awaaz me baat karein."
+        "Namaste! Main MYRAA AI hoon. Mic dabayein ya 'Hey Myraa' / 'Switch to Jarvis' bolein."
     )
     val currentAiReply: StateFlow<String> = _currentAiReply.asStateFlow()
 
@@ -141,6 +182,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
     val voiceOutputError: StateFlow<String?> = _voiceOutputError.asStateFlow()
 
     private var activeSpeakJob: Job? = null
+    private var bannerClearJob: Job? = null
 
     @Volatile
     private var isProcessingCommand = false
@@ -152,6 +194,9 @@ class MyraaSessionCoordinator private constructor(context: Context) {
     private var lastProcessedCommandAt = 0L
 
     @Volatile
+    private var lastSpokenTextForRetry = ""
+
+    @Volatile
     private var cachedMemoryContext: String = ""
 
     @Volatile
@@ -159,7 +204,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
 
     companion object {
         const val GREETING_TEXT =
-            "Namaste! Main MYRAA AI hoon, aapki Mahi voice ready hai. Boliye main aapki kya madad karu?"
+            "Namaste! Main MYRAA AI hoon, Gemini streaming voice ready hai."
 
         internal val RAPID_GESTURE_TARGETS = setOf(
             "scroll_down",
@@ -193,6 +238,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         refreshVoiceProviderState()
         refreshVoiceGuardState()
         fleetManager.refreshFleetStatus(clearErrors = true)
+        syncWakeWordStandbyState()
     }
 
     private suspend fun getPromptMemoryContextFast(): String {
@@ -208,6 +254,220 @@ class MyraaSessionCoordinator private constructor(context: Context) {
             }
         }
     }
+
+    // --- SHARED BRAIN: CONVERSATION HISTORY + TASK CONTEXT ---
+
+    private fun appendTurn(
+        isUser: Boolean,
+        text: String,
+        assistant: AssistantPersona = _activeAssistant.value,
+        actionType: String = "CHAT"
+    ) {
+        val clean = text.trim()
+        if (clean.isBlank()) return
+        val label = if (isUser) "You" else assistant.displayName
+        val turn = ConversationTurn(
+            id = UUID.randomUUID().toString(),
+            isUser = isUser,
+            speakerLabel = label,
+            text = clean,
+            assistant = assistant,
+            actionType = actionType
+        )
+        _conversationHistory.value = (_conversationHistory.value + turn).takeLast(30)
+    }
+
+    private fun buildConversationContextForBrain(): String {
+        val recent = _conversationHistory.value.takeLast(8)
+        if (recent.isEmpty()) return ""
+        return recent.joinToString("\n") { turn ->
+            "${turn.speakerLabel}: ${turn.text}"
+        }
+    }
+
+    private fun buildSharedTaskSummaryForBrain(): String {
+        val task = _sharedTaskContext.value
+        if (task.activeTaskTitle.isBlank() && task.activeTaskPrompt.isBlank()) return ""
+        return buildString {
+            append("TaskType=${task.activeTaskType.ifBlank { "GENERAL" }}; ")
+            append("Title=\"${task.activeTaskTitle}\"; ")
+            if (task.activeTaskPrompt.isNotBlank()) append("Prompt=\"${task.activeTaskPrompt}\"; ")
+            if (task.progressSummary.isNotBlank()) append("Progress=\"${task.progressSummary}\"; ")
+            append("InProgress=${task.isInProgress}")
+        }
+    }
+
+    fun syncExternalTaskProgress(
+        taskType: String,
+        title: String,
+        prompt: String,
+        progressSummary: String,
+        isInProgress: Boolean = true
+    ) {
+        _sharedTaskContext.value = SharedTaskContext(
+            activeTaskType = taskType,
+            activeTaskTitle = title,
+            activeTaskPrompt = prompt,
+            progressSummary = progressSummary,
+            isInProgress = isInProgress,
+            updatedAtMs = System.currentTimeMillis()
+        )
+    }
+
+    fun clearSharedConversation() {
+        _conversationHistory.value = emptyList()
+        _sharedTaskContext.value = SharedTaskContext()
+    }
+
+    // --- ASSISTANT SWITCHING & HEY MYRAA WAKE WORD ---
+
+    fun switchAssistant(
+        target: AssistantPersona,
+        trailingCommand: String = "",
+        speakConfirmation: Boolean = true
+    ) {
+        val previous = _activeAssistant.value
+        _activeAssistant.value = target
+        prefs.setActiveAssistant(target)
+        wakeWordManager.updateActivePersona(target)
+
+        // Show activation indicator banner ("JARVIS MODE ACTIVATED" / "MYRAA MODE ACTIVATED")
+        showModeBanner(target.activationBanner)
+        playReadyChime()
+
+        val task = _sharedTaskContext.value
+        val confirmationText = when (target) {
+            AssistantPersona.JARVIS -> {
+                if (task.activeTaskTitle.isNotBlank() && task.isInProgress) {
+                    "Jarvis online. I have the ${task.activeTaskTitle} task. Let's continue."
+                } else {
+                    "Jarvis online. How can I help you?"
+                }
+            }
+            AssistantPersona.MYRAA -> {
+                if (task.activeTaskTitle.isNotBlank() && task.isInProgress) {
+                    "Myraa online! I have the ${task.activeTaskTitle} task. Let's continue."
+                } else if (previous == AssistantPersona.JARVIS) {
+                    "Myraa online. Yes, I'm listening!"
+                } else {
+                    "Yes, I'm listening!"
+                }
+            }
+        }
+
+        _currentAiReply.value = confirmationText
+        appendTurn(isUser = false, text = confirmationText, assistant = target, actionType = "SWITCH_ASSISTANT")
+
+        if (trailingCommand.isNotBlank()) {
+            if (speakConfirmation) {
+                speakAssistantResponse(confirmationText, onComplete = {
+                    processTextCommand(trailingCommand)
+                })
+            } else {
+                processTextCommand(trailingCommand)
+            }
+        } else if (speakConfirmation) {
+            speakAssistantResponse(confirmationText)
+        }
+    }
+
+    private fun showModeBanner(bannerText: String) {
+        bannerClearJob?.cancel()
+        _assistantSwitchBanner.value = bannerText
+        bannerClearJob = coordinatorScope.launch {
+            delay(3200L)
+            _assistantSwitchBanner.value = null
+        }
+    }
+
+    private fun handleStandbyWakeRoute(route: VoiceRouteMatch, rawTranscript: String) {
+        _currentSpeechTranscript.value = rawTranscript
+        when (route) {
+            is VoiceRouteMatch.SwitchToJarvis -> {
+                appendTurn(isUser = true, text = rawTranscript, assistant = _activeAssistant.value, actionType = "SWITCH_ASSISTANT")
+                switchAssistant(AssistantPersona.JARVIS, trailingCommand = route.trailingCommand)
+            }
+            is VoiceRouteMatch.SwitchToMyraa -> {
+                appendTurn(isUser = true, text = rawTranscript, assistant = _activeAssistant.value, actionType = "SWITCH_ASSISTANT")
+                switchAssistant(AssistantPersona.MYRAA, trailingCommand = route.trailingCommand)
+            }
+            is VoiceRouteMatch.WakeWordHeyMyraa -> {
+                appendTurn(isUser = true, text = rawTranscript, assistant = AssistantPersona.MYRAA, actionType = "WAKE_MYRAA")
+                handleHeyMyraaWake(route.trailingCommand)
+            }
+            VoiceRouteMatch.None -> Unit
+        }
+    }
+
+    fun handleHeyMyraaWake(trailingCommand: String = "") {
+        // Ensure Myraa avatar is active while preserving all shared conversation & tasks
+        if (_activeAssistant.value != AssistantPersona.MYRAA) {
+            _activeAssistant.value = AssistantPersona.MYRAA
+            prefs.setActiveAssistant(AssistantPersona.MYRAA)
+        }
+        wakeWordManager.updateActivePersona(AssistantPersona.MYRAA)
+        showModeBanner(AssistantPersona.MYRAA.activationBanner)
+
+        if (trailingCommand.isNotBlank()) {
+            processTextCommand(trailingCommand)
+            return
+        }
+
+        val wakeAck = "Yes, I'm listening!"
+        _currentAiReply.value = wakeAck
+        appendTurn(isUser = false, text = wakeAck, assistant = AssistantPersona.MYRAA, actionType = "WAKE_MYRAA")
+        playReadyChime()
+
+        // Activate listening animation, speak confirmation, then open direct command capture
+        voiceManager.setCompanionState(CompanionState.LISTENING)
+        speakAssistantResponse(wakeAck, onComplete = {
+            if (!_isSessionActive.value) {
+                startPushToTalk("Myraa listening — speak your command...")
+            } else if (_isListeningPaused.value) {
+                resumeListening()
+            }
+        })
+    }
+
+    // --- WAKE WORD & MUTE CONTROLS ---
+
+    fun setWakeWordEnabled(enabled: Boolean) {
+        prefs.setWakeWordEnabled(enabled)
+        _isWakeWordEnabled.value = enabled
+        syncWakeWordStandbyState()
+    }
+
+    fun syncWakeWordStandbyState() {
+        val shouldStandby = _isWakeWordEnabled.value &&
+            !_isSessionActive.value &&
+            voiceManager.companionState.value == CompanionState.IDLE
+        if (shouldStandby) {
+            wakeWordManager.startStandby(_activeAssistant.value)
+        } else if (!_isWakeWordEnabled.value) {
+            wakeWordManager.stopStandby()
+        }
+    }
+
+    fun toggleTtsMute() {
+        val newMuted = !_isTtsMuted.value
+        _isTtsMuted.value = newMuted
+        prefs.setTtsMuted(newMuted)
+        if (newMuted) {
+            activeSpeakJob?.cancel()
+            elevenLabsClient.stopSpeaking()
+            if (_isSessionActive.value && !_isListeningPaused.value) {
+                voiceManager.resumeListeningAfterSpeech()
+            } else {
+                voiceManager.setCompanionState(CompanionState.IDLE)
+                coordinatorScope.launch {
+                    delay(220L)
+                    syncWakeWordStandbyState()
+                }
+            }
+        }
+    }
+
+    // --- VOICE PROVIDER & BIOMETRICS ---
 
     fun setVoiceProviderMode(mode: String) {
         prefs.setVoiceProviderMode(mode)
@@ -247,6 +507,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         _bossEnrollmentStatus.value = "Listening 2.6s — boliye: 'Hey MYRAA, main Priyanshu hoon'..."
 
         coordinatorScope.launch {
+            wakeWordManager.setSuppressedForOutputOrCapture(true, _activeAssistant.value)
             val wasSessionActive = _isSessionActive.value
             val wasPaused = _isListeningPaused.value
             if (wasSessionActive && !wasPaused) {
@@ -276,7 +537,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                         statusLabel = "${finalProfile.bossName} Enrolled (${finalProfile.sampleCount}x • ${finalProfile.meanPitchHz.toInt()} Hz)"
                     )
                     _bossEnrollmentStatus.value =
-                        "Boss Voice ID saved (${finalProfile.sampleCount} sample(s), pitch ${finalProfile.meanPitchHz.toInt()} Hz). Doosri awaaz aate hi warning milegi!"
+                        "Boss Voice ID saved (${finalProfile.sampleCount} sample(s), pitch ${finalProfile.meanPitchHz.toInt()} Hz)."
                     playReadyChime()
                 }.onFailure { err ->
                     _bossEnrollmentStatus.value = err.localizedMessage ?: "Voice sample capture failed."
@@ -285,13 +546,16 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                 _isEnrollingBossVoice.value = false
                 if (wasSessionActive && !wasPaused) {
                     voiceManager.resumeListening()
+                } else {
+                    wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
+                    syncWakeWordStandbyState()
                 }
             }
         }
     }
 
     fun prewarmVoiceGreeting() {
-        // Prewarm is intentionally skipped at launch to preserve free-tier TTS RPM quota.
+        // Skipped at cold launch to preserve API quota; streaming starts fast on demand.
     }
 
     private fun playReadyChime() {
@@ -299,7 +563,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
             try {
                 val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 65)
                 tone.startTone(ToneGenerator.TONE_PROP_ACK, 90)
-                kotlinx.coroutines.delay(130L)
+                delay(130L)
                 tone.release()
             } catch (_: Exception) {}
         }
@@ -313,30 +577,81 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         refreshVoiceProviderState()
         refreshVoiceGuardState()
         fleetManager.refreshFleetStatus(clearErrors = true)
+        syncWakeWordStandbyState()
     }
 
     fun finishUtteranceNow() {
         voiceManager.finishUtteranceNow()
     }
 
+    fun startPushToTalk(statusPrompt: String = "Listening (Push-to-Talk)...") {
+        // Smoothly interrupt ongoing TTS immediately when user initiates speaking
+        activeSpeakJob?.cancel()
+        elevenLabsClient.stopSpeaking()
+        wakeWordManager.setSuppressedForOutputOrCapture(true, _activeAssistant.value)
+        _voiceOutputError.value = null
+        voiceManager.startPushToTalkCapture(statusPrompt)
+    }
+
+    fun releasePushToTalk() {
+        voiceManager.releasePushToTalk()
+    }
+
     fun replayCurrentReply() {
-        speakMahiResponse(_currentAiReply.value)
+        speakAssistantResponse(_currentAiReply.value, forceEvenIfMuted = true)
+    }
+
+    fun retryLastSpeech() {
+        val text = lastSpokenTextForRetry.ifBlank { _currentAiReply.value }
+        _voiceOutputError.value = null
+        speakAssistantResponse(text, forceEvenIfMuted = true)
     }
 
     fun speakMahiResponse(text: String) {
+        speakAssistantResponse(text)
+    }
+
+    fun speakAssistantResponse(
+        text: String,
+        forceEvenIfMuted: Boolean = false,
+        onComplete: (() -> Unit)? = null
+    ) {
+        val persona = _activeAssistant.value
+        lastSpokenTextForRetry = text
+
+        if (_isTtsMuted.value && !forceEvenIfMuted) {
+            if (_isSessionActive.value && !_isListeningPaused.value) {
+                voiceManager.resumeListeningAfterSpeech()
+            } else {
+                voiceManager.setCompanionState(CompanionState.IDLE)
+                syncWakeWordStandbyState()
+            }
+            onComplete?.invoke()
+            return
+        }
+
         activeSpeakJob?.cancel()
         activeSpeakJob = coordinatorScope.launch {
             _voiceOutputError.value = null
+            // Suspend wake-word listener immediately so assistant NEVER hears its own TTS output
+            wakeWordManager.setSuppressedForOutputOrCapture(true, persona)
             voiceManager.suspendListeningForProcessing(CompanionState.TALKING)
+
+            val selectedVoiceName = prefs.getVoiceNameForPersona(persona)
+            val selectedTtsModel = prefs.getSelectedTtsModel()
+
             elevenLabsClient.speakText(
                 text = text,
                 apiKey = prefs.getVoiceApiKey(),
                 voiceId = prefs.getSelectedVoiceId(),
                 modelId = prefs.getSelectedVoiceModel(),
                 speechSpeed = prefs.getSpeechSpeed(),
+                voiceNameOverride = selectedVoiceName,
+                ttsModelOverride = selectedTtsModel,
                 onPlaybackStarted = {
                     _voiceOutputError.value = null
                     fleetManager.clearAgentError("mahi_voice_output")
+                    wakeWordManager.setSuppressedForOutputOrCapture(true, persona)
                     voiceManager.suspendListeningForProcessing(CompanionState.TALKING)
                 },
                 onPlaybackCompleted = {
@@ -345,21 +660,32 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                     } else {
                         voiceManager.setCompanionState(CompanionState.IDLE)
                     }
+                    coordinatorScope.launch {
+                        delay(260L)
+                        val micHoldingSession = _isSessionActive.value && !_isListeningPaused.value
+                        if (!micHoldingSession && _isWakeWordEnabled.value) {
+                            wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
+                            wakeWordManager.startStandby(_activeAssistant.value)
+                        }
+                        onComplete?.invoke()
+                    }
                 },
                 onError = { err ->
-                    if (ElevenLabsClient.isHardVoiceConfigError(err)) {
-                        _voiceOutputError.value = err
-                        fleetManager.recordAgentError("mahi_voice_output", err)
-                    } else {
-                        // Transient 409/429/5xx: ack cue already sounded and reply text is visible;
-                        // never flash a scary red error banner or stall listening.
-                        _voiceOutputError.value = null
-                        fleetManager.clearAgentError("mahi_voice_output")
-                    }
+                    // Show real diagnostic error + Retry CTA for EVERY Gemini TTS failure (never fake audio)
+                    _voiceOutputError.value = err
+                    fleetManager.recordAgentError("mahi_voice_output", err)
                     if (_isSessionActive.value && !_isListeningPaused.value) {
                         voiceManager.resumeListeningAfterSpeech()
                     } else {
                         voiceManager.setCompanionState(CompanionState.IDLE)
+                    }
+                    coordinatorScope.launch {
+                        delay(260L)
+                        val micHoldingSession = _isSessionActive.value && !_isListeningPaused.value
+                        if (!micHoldingSession && _isWakeWordEnabled.value) {
+                            wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
+                            wakeWordManager.startStandby(_activeAssistant.value)
+                        }
                     }
                 }
             )
@@ -368,7 +694,11 @@ class MyraaSessionCoordinator private constructor(context: Context) {
 
     fun startSession() {
         if (_isStartingSession.value || _isSessionActive.value) return
+        activeSpeakJob?.cancel()
+        elevenLabsClient.stopSpeaking()
+        wakeWordManager.setSuppressedForOutputOrCapture(true, _activeAssistant.value)
         _isStartingSession.value = true
+
         coordinatorScope.launch {
             try {
                 val report = initVerifier.verifyAll(checkLiveConnectivity = false)
@@ -376,6 +706,8 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                     voiceManager.setCompanionState(CompanionState.ERROR)
                     _currentAiReply.value = report.buildSummaryMessage()
                     _preflightReportDialog.value = report
+                    wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
+                    syncWakeWordStandbyState()
                     return@launch
                 }
                 if (report.warningMessages.isNotEmpty()) {
@@ -396,6 +728,8 @@ class MyraaSessionCoordinator private constructor(context: Context) {
     fun activateSessionAfterVerification() {
         _isSessionActive.value = true
         _isListeningPaused.value = false
+        wakeWordManager.setSuppressedForOutputOrCapture(true, _activeAssistant.value)
+
         coordinatorScope.launch {
             try {
                 val summary = withContext(Dispatchers.IO) {
@@ -425,7 +759,11 @@ class MyraaSessionCoordinator private constructor(context: Context) {
 
                 val mandatoryUnavailable = summary.unavailableAgents.filter { !it.isOptional }
                 _currentAiReply.value = if (mandatoryUnavailable.isEmpty()) {
-                    "Main sun rahi hoon! Boliye kya kaam hai?"
+                    if (_activeAssistant.value == AssistantPersona.JARVIS) {
+                        "Jarvis listening. Awaiting your command."
+                    } else {
+                        "Main sun rahi hoon! Boliye kya kaam hai?"
+                    }
                 } else {
                     val coreReasons = mandatoryUnavailable.joinToString("; ") {
                         "${it.name}: ${it.errorReason ?: it.detailMessage}"
@@ -457,6 +795,8 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         try { DigitalMouseService.stop(appContext) } catch (_: Exception) {}
         coordinatorScope.launch {
             fleetManager.stopAllAgents()
+            wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
+            syncWakeWordStandbyState()
         }
     }
 
@@ -474,6 +814,9 @@ class MyraaSessionCoordinator private constructor(context: Context) {
             startSession()
             return
         }
+        activeSpeakJob?.cancel()
+        elevenLabsClient.stopSpeaking()
+        wakeWordManager.setSuppressedForOutputOrCapture(true, _activeAssistant.value)
         _isListeningPaused.value = false
         voiceManager.resumeListening()
         if (notifyService) {
@@ -516,7 +859,8 @@ class MyraaSessionCoordinator private constructor(context: Context) {
             _lastActionSuccess.value = result.success
             val feedback = result.spokenFeedback ?: result.details
             _currentAiReply.value = feedback
-            speakMahiResponse(feedback)
+            appendTurn(isUser = false, text = feedback, assistant = _activeAssistant.value, actionType = result.actionType)
+            speakAssistantResponse(feedback)
         }
     }
 
@@ -549,7 +893,8 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         }
         val cancelMsg = "Theek hai, yeh action cancel kar diya hai."
         _currentAiReply.value = cancelMsg
-        speakMahiResponse(cancelMsg)
+        appendTurn(isUser = false, text = cancelMsg, assistant = _activeAssistant.value, actionType = "CANCELLED")
+        speakAssistantResponse(cancelMsg)
     }
 
     fun processTextCommand(commandText: String) {
@@ -559,19 +904,23 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         val now = System.currentTimeMillis()
         val dedupeKey = trimmed.lowercase()
         if (isProcessingCommand) return
-        if (dedupeKey == lastProcessedCommandKey && (now - lastProcessedCommandAt) < 1800L) return
+        if (dedupeKey == lastProcessedCommandKey && (now - lastProcessedCommandAt) < 1200L) return
 
         isProcessingCommand = true
         lastProcessedCommandKey = dedupeKey
         lastProcessedCommandAt = now
         _currentSpeechTranscript.value = trimmed
+        val currentPersona = _activeAssistant.value
+        appendTurn(isUser = true, text = trimmed, assistant = currentPersona, actionType = "PROMPT")
 
         coordinatorScope.launch {
             try {
                 _voiceOutputError.value = null
                 activeSpeakJob?.cancel()
                 elevenLabsClient.stopSpeaking()
+                wakeWordManager.setSuppressedForOutputOrCapture(true, currentPersona)
                 voiceManager.suspendListeningForProcessing(CompanionState.THINKING)
+
                 val apiKey = prefs.getGeminiApiKey()
                 val model = prefs.getSelectedGeminiModel()
                 val screenSnapshot = if (RealScreenCaptureService.isSharingActive.value) {
@@ -585,6 +934,9 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                     ""
                 }
                 val memoryContext = getPromptMemoryContextFast()
+                val conversationCtx = buildConversationContextForBrain()
+                val sharedTaskCtx = buildSharedTaskSummaryForBrain()
+
                 val parsed = withTimeout(20_000L) {
                     geminiClient.interpretCommand(
                         prompt = trimmed,
@@ -593,6 +945,9 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                         screenImageBase64 = screenSnapshot,
                         memoryContext = memoryContext,
                         screenContextSummary = screenUiSummary,
+                        activeAssistant = currentPersona,
+                        conversationContext = conversationCtx,
+                        sharedTaskSummary = sharedTaskCtx,
                         onModelAutoUpdated = { workingModel ->
                             if (workingModel != model) {
                                 prefs.setSelectedGeminiModel(workingModel)
@@ -616,6 +971,9 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                 _currentAiReply.value = "Command process karne me error aaya: ${e.localizedMessage}"
                 if (_isSessionActive.value && !_isListeningPaused.value) {
                     voiceManager.resumeListeningAfterSpeech()
+                } else {
+                    wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
+                    syncWakeWordStandbyState()
                 }
             } finally {
                 isProcessingCommand = false
@@ -627,19 +985,25 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         if (isProcessingCommand || audioWavBytes.size < 100) {
             if (_isSessionActive.value && !_isListeningPaused.value) {
                 voiceManager.resumeListeningAfterSpeech()
+            } else {
+                wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
+                syncWakeWordStandbyState()
             }
             return
         }
 
         isProcessingCommand = true
         _currentSpeechTranscript.value = "Voice message captured..."
+        val currentPersona = _activeAssistant.value
 
         coordinatorScope.launch {
             try {
                 _voiceOutputError.value = null
                 activeSpeakJob?.cancel()
                 elevenLabsClient.stopSpeaking()
+                wakeWordManager.setSuppressedForOutputOrCapture(true, currentPersona)
                 voiceManager.suspendListeningForProcessing(CompanionState.THINKING)
+
                 val apiKey = prefs.getGeminiApiKey()
                 val model = prefs.getSelectedGeminiModel()
                 val screenSnapshot = if (RealScreenCaptureService.isSharingActive.value) {
@@ -653,7 +1017,6 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                     ""
                 }
 
-                // Ultra-fast (< 3ms) On-Device Boss/Jaan Speaker Verification
                 val bossGuardDirective = withContext(Dispatchers.Default) {
                     if (prefs.isBossVoiceGuardEnabled() && prefs.hasBossVoiceprint()) {
                         val enrolled = VoiceprintProfile.fromJsonString(prefs.getBossVoiceprintJson())
@@ -672,6 +1035,9 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                 }
 
                 val memoryContext = bossGuardDirective + getPromptMemoryContextFast()
+                val conversationCtx = buildConversationContextForBrain()
+                val sharedTaskCtx = buildSharedTaskSummaryForBrain()
+
                 val parsed = withTimeout(20_000L) {
                     geminiClient.interpretAudioCommand(
                         audioWavBytes = audioWavBytes,
@@ -680,6 +1046,9 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                         screenImageBase64 = screenSnapshot,
                         memoryContext = memoryContext,
                         screenContextSummary = screenUiSummary,
+                        activeAssistant = currentPersona,
+                        conversationContext = conversationCtx,
+                        sharedTaskSummary = sharedTaskCtx,
                         onModelAutoUpdated = { workingModel ->
                             if (workingModel != model) {
                                 prefs.setSelectedGeminiModel(workingModel)
@@ -689,6 +1058,8 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                 }
                 val heard = parsed.heardSummary.ifBlank { "Voice command" }
                 _currentSpeechTranscript.value = heard
+                appendTurn(isUser = true, text = heard, assistant = currentPersona, actionType = parsed.actionType)
+
                 if (apiKey.isNotBlank() && !parsed.spokenResponse.contains("connect nahi ho paaya", ignoreCase = true)) {
                     fleetManager.clearAgentError("gemini_intelligence")
                 }
@@ -705,6 +1076,9 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                 _currentAiReply.value = "Voice samajhne me error aaya: ${e.localizedMessage}"
                 if (_isSessionActive.value && !_isListeningPaused.value) {
                     voiceManager.resumeListeningAfterSpeech()
+                } else {
+                    wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
+                    syncWakeWordStandbyState()
                 }
             } finally {
                 isProcessingCommand = false
@@ -734,8 +1108,9 @@ class MyraaSessionCoordinator private constructor(context: Context) {
             _lastExecutedAction.value = "BLOCKED"
             _lastActionSuccess.value = false
             _currentAiReply.value = rejectMsg
+            appendTurn(isUser = false, text = rejectMsg, assistant = _activeAssistant.value, actionType = "BLOCKED")
             voiceManager.setCompanionState(CompanionState.ERROR)
-            speakMahiResponse("Suraksha kaaran se yeh action block kiya gaya hai.")
+            speakAssistantResponse("Suraksha kaaran se yeh action block kiya gaya hai.")
             return
         }
 
@@ -755,13 +1130,40 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         coordinatorScope.launch {
             try {
                 when (parsed.actionType.uppercase()) {
+                    "SWITCH_ASSISTANT" -> {
+                        val targetPersona = AssistantPersona.fromId(parsed.target)
+                        _lastExecutedAction.value = "SWITCH_ASSISTANT (${targetPersona.displayName})"
+                        _lastActionSuccess.value = true
+                        actionExecutor.logPipelineOutcome(
+                            rawPrompt = parsed.rawPrompt,
+                            recognizedIntent = parsed.intent,
+                            actionType = "SWITCH_ASSISTANT",
+                            target = targetPersona.displayName,
+                            agentInvolved = "Dual Assistant Orchestrator",
+                            confirmationStatus = confirmationStatus,
+                            status = "SUCCESS",
+                            spokenResponse = targetPersona.activationBanner,
+                            details = "Switched assistant while preserving shared brain & task"
+                        )
+                        isProcessingCommand = false
+                        switchAssistant(target = targetPersona, trailingCommand = parsed.extraData)
+                        return@launch
+                    }
+                    "WAKE_MYRAA" -> {
+                        _lastExecutedAction.value = "WAKE_MYRAA"
+                        _lastActionSuccess.value = true
+                        isProcessingCommand = false
+                        handleHeyMyraaWake(parsed.extraData)
+                        return@launch
+                    }
                     "PAUSE_LISTENING" -> {
                         val res = actionExecutor.executeCommand(parsed, confirmationStatus)
                         _lastExecutedAction.value = res.actionType
                         _lastActionSuccess.value = res.success
                         _currentAiReply.value = parsed.spokenResponse
+                        appendTurn(isUser = false, text = parsed.spokenResponse, assistant = _activeAssistant.value, actionType = "PAUSE_LISTENING")
                         pauseListening()
-                        speakMahiResponse(parsed.spokenResponse)
+                        speakAssistantResponse(parsed.spokenResponse)
                         return@launch
                     }
                     "RESUME_LISTENING" -> {
@@ -769,8 +1171,9 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                         _lastExecutedAction.value = res.actionType
                         _lastActionSuccess.value = res.success
                         _currentAiReply.value = parsed.spokenResponse
+                        appendTurn(isUser = false, text = parsed.spokenResponse, assistant = _activeAssistant.value, actionType = "RESUME_LISTENING")
                         resumeListening()
-                        speakMahiResponse(parsed.spokenResponse)
+                        speakAssistantResponse(parsed.spokenResponse)
                         return@launch
                     }
                     "STOP_AI" -> {
@@ -778,16 +1181,8 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                         _lastExecutedAction.value = "STOP_AI"
                         _lastActionSuccess.value = true
                         _currentAiReply.value = parsed.spokenResponse
-                        voiceManager.suspendListeningForProcessing(CompanionState.TALKING)
-                        elevenLabsClient.speakText(
-                            text = parsed.spokenResponse,
-                            apiKey = prefs.getVoiceApiKey(),
-                            voiceId = prefs.getSelectedVoiceId(),
-                            modelId = prefs.getSelectedVoiceModel(),
-                            speechSpeed = prefs.getSpeechSpeed(),
-                            onPlaybackCompleted = { stopSession() },
-                            onError = { stopSession() }
-                        )
+                        appendTurn(isUser = false, text = parsed.spokenResponse, assistant = _activeAssistant.value, actionType = "STOP_AI")
+                        speakAssistantResponse(parsed.spokenResponse, onComplete = { stopSession() })
                         return@launch
                     }
                     "LIST_APPS" -> {
@@ -797,7 +1192,8 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                         _lastExecutedAction.value = res.actionType
                         _lastActionSuccess.value = res.success
                         _currentAiReply.value = parsed.spokenResponse
-                        speakMahiResponse(parsed.spokenResponse)
+                        appendTurn(isUser = false, text = parsed.spokenResponse, assistant = _activeAssistant.value, actionType = "LIST_APPS")
+                        speakAssistantResponse(parsed.spokenResponse)
                         return@launch
                     }
                     "SHOW_HISTORY" -> {
@@ -809,11 +1205,20 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                     }
                     "BUILD_WEBSITE" -> {
                         val res = actionExecutor.executeCommand(parsed, confirmationStatus)
+                        val webPrompt = parsed.target.ifBlank { parsed.rawPrompt }
+                        syncExternalTaskProgress(
+                            taskType = "BUILD_WEBSITE",
+                            title = com.example.webbuilder.WebsiteBuilderManager.deriveTitleFromPrompt(webPrompt),
+                            prompt = webPrompt,
+                            progressSummary = "Web Studio open; generating responsive website HTML",
+                            isInProgress = true
+                        )
                         _lastExecutedAction.value = res.actionType
                         _lastActionSuccess.value = res.success
                         _currentAiReply.value = parsed.spokenResponse
-                        _navigateToWebBuilderEvent.tryEmit(parsed.target.ifBlank { parsed.rawPrompt })
-                        speakMahiResponse(parsed.spokenResponse)
+                        appendTurn(isUser = false, text = parsed.spokenResponse, assistant = _activeAssistant.value, actionType = "BUILD_WEBSITE")
+                        _navigateToWebBuilderEvent.tryEmit(webPrompt)
+                        speakAssistantResponse(parsed.spokenResponse)
                         return@launch
                     }
                 }
@@ -834,6 +1239,8 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                     )
 
                 _currentAiReply.value = finalSpeech
+                appendTurn(isUser = false, text = finalSpeech, assistant = _activeAssistant.value, actionType = parsed.actionType)
+
                 if (!result.success) {
                     voiceManager.setCompanionState(CompanionState.ERROR)
                 }
@@ -844,9 +1251,10 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                         voiceManager.resumeListeningAfterSpeech()
                     } else {
                         voiceManager.setCompanionState(CompanionState.IDLE)
+                        syncWakeWordStandbyState()
                     }
                 } else {
-                    speakMahiResponse(finalSpeech)
+                    speakAssistantResponse(finalSpeech)
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -857,7 +1265,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                 _lastActionSuccess.value = false
                 _currentAiReply.value = "Action execute karte waqt error aaya: ${e.localizedMessage}"
                 voiceManager.setCompanionState(CompanionState.ERROR)
-                speakMahiResponse("Maaf kijiye, action execute nahi ho paaya.")
+                speakAssistantResponse("Maaf kijiye, action execute nahi ho paaya.")
             }
         }
     }

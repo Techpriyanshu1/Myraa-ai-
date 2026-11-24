@@ -27,6 +27,8 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -102,6 +104,7 @@ fun MemoryCoreScreen(
     var labelInput by remember { mutableStateOf("") }
     var contentInput by remember { mutableStateOf("") }
     var feedbackMessage by remember { mutableStateOf<String?>(null) }
+    var showPrivateDetails by remember { mutableStateOf(false) }
 
     Scaffold(
         containerColor = DarkBackground,
@@ -133,6 +136,18 @@ fun MemoryCoreScreen(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back",
                             tint = TextPrimary
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = { showPrivateDetails = !showPrivateDetails },
+                        modifier = Modifier.testTag("memory_core_privacy_toggle")
+                    ) {
+                        Icon(
+                            imageVector = if (showPrivateDetails) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (showPrivateDetails) "Hide Private Details" else "Reveal Private Details",
+                            tint = CyanPrimary
                         )
                     }
                 },
@@ -186,7 +201,11 @@ fun MemoryCoreScreen(
                                 }
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Text(
-                                    text = MemoryCoreManager.PERMANENT_MEMORY_LABEL,
+                                    text = if (showPrivateDetails) {
+                                        MemoryCoreManager.PERMANENT_MEMORY_LABEL
+                                    } else {
+                                        "Protected Core Identity"
+                                    },
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.ExtraBold,
                                     color = TextPrimary
@@ -208,7 +227,7 @@ fun MemoryCoreScreen(
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "PERMANENT • LOCKED",
+                                    text = if (showPrivateDetails) "PERMANENT • LOCKED" else "HIDDEN • LOCKED",
                                     color = AuroraPink,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.ExtraBold
@@ -219,7 +238,11 @@ fun MemoryCoreScreen(
                         Spacer(modifier = Modifier.height(10.dp))
 
                         Text(
-                            text = MemoryCoreManager.PERMANENT_MEMORY_CONTENT,
+                            text = if (showPrivateDetails) {
+                                MemoryCoreManager.PERMANENT_MEMORY_CONTENT
+                            } else {
+                                "•••••••••• •••••••••• ••••••••••\nPersonal relationship details are hidden for privacy while staying active in AI reasoning."
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextPrimary,
                             fontWeight = FontWeight.Medium
@@ -228,7 +251,11 @@ fun MemoryCoreScreen(
                         Spacer(modifier = Modifier.height(8.dp))
 
                         Text(
-                            text = "Core identity memory — always active in every MYRAA AI conversation and cannot be deleted or bypassed.",
+                            text = if (showPrivateDetails) {
+                                "Core identity memory — always active in every MYRAA AI conversation and cannot be deleted or bypassed."
+                            } else {
+                                "Tap the eye icon at the top right if you wish to temporarily reveal stored personal details."
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = TextSecondary,
                             fontSize = 11.sp
@@ -415,6 +442,7 @@ fun MemoryCoreScreen(
                 items(userMemories, key = { it.id }) { entry ->
                     UserMemoryItemCard(
                         entry = entry,
+                        showPrivateDetails = showPrivateDetails,
                         onDelete = {
                             coroutineScope.launch {
                                 memoryManager.deleteUserMemory(entry.id)
@@ -434,6 +462,7 @@ fun MemoryCoreScreen(
 @Composable
 private fun UserMemoryItemCard(
     entry: MemoryEntryEntity,
+    showPrivateDetails: Boolean,
     onDelete: () -> Unit
 ) {
     Card(
@@ -468,7 +497,7 @@ private fun UserMemoryItemCard(
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = entry.label,
+                        text = if (showPrivateDetails) entry.label else "${entry.category} Note (Hidden)",
                         style = MaterialTheme.typography.titleSmall,
                         color = TextPrimary,
                         fontWeight = FontWeight.Bold
@@ -476,7 +505,7 @@ private fun UserMemoryItemCard(
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = entry.content,
+                    text = if (showPrivateDetails) entry.content else "•••••••••••• (Hidden for privacy)",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )

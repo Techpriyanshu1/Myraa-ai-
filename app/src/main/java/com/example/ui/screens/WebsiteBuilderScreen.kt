@@ -36,7 +36,6 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AssistChip
@@ -83,6 +82,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.data.api.GeminiClient
 import com.example.data.pref.SecurePreferences
+import com.example.ui.components.MyraaBrandIcon
+import com.example.voice.MyraaSessionCoordinator
 import com.example.webbuilder.GeneratedWebsiteProject
 import com.example.webbuilder.WebsiteBuilderManager
 import kotlinx.coroutines.launch
@@ -102,6 +103,7 @@ fun WebsiteBuilderScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     val prefs = remember { SecurePreferences(context) }
+    val coordinator = remember(context) { MyraaSessionCoordinator.getInstance(context) }
     val geminiClient = remember { GeminiClient() }
     val webManager = remember { WebsiteBuilderManager(context) }
 
@@ -109,7 +111,7 @@ fun WebsiteBuilderScreen(
     var currentTitle by remember { mutableStateOf("MYRAA Web Studio") }
     var currentHtml by remember {
         mutableStateOf(
-            WebsiteBuilderManager.buildStarterTemplate("Modern Personal Portfolio & AI Showcase")
+            WebsiteBuilderManager.buildStarterTemplate("Modern Personal Portfolio & AI Showcase", context)
         )
     }
     var savedProjects by remember { mutableStateOf<List<GeneratedWebsiteProject>>(emptyList()) }
@@ -140,6 +142,14 @@ fun WebsiteBuilderScreen(
         if (clean.isBlank() || isGenerating) return
         focusManager.clearFocus()
         isGenerating = true
+        val pendingTitle = WebsiteBuilderManager.deriveTitleFromPrompt(clean)
+        coordinator.syncExternalTaskProgress(
+            taskType = "BUILD_WEBSITE",
+            title = pendingTitle,
+            prompt = clean,
+            progressSummary = "Generating HTML5 website...",
+            isInProgress = true
+        )
         scope.launch {
             val res = geminiClient.generateWebsiteHtml(
                 prompt = clean,
@@ -148,14 +158,29 @@ fun WebsiteBuilderScreen(
                 existingHtml = if (useExistingHtml) currentHtml else null
             )
             res.onSuccess { generatedHtml ->
+                val htmlWithFavicon = WebsiteBuilderManager.injectFaviconIfMissing(generatedHtml, context)
                 val title = WebsiteBuilderManager.deriveTitleFromPrompt(clean)
                 currentTitle = title
-                currentHtml = generatedHtml
-                val saved = webManager.saveProject(title, clean, generatedHtml)
+                currentHtml = htmlWithFavicon
+                val saved = webManager.saveProject(title, clean, htmlWithFavicon)
                 savedProjects = webManager.getSavedProjects()
                 selectedTab = 0
+                coordinator.syncExternalTaskProgress(
+                    taskType = "BUILD_WEBSITE",
+                    title = saved.title,
+                    prompt = clean,
+                    progressSummary = "Website built & saved (${htmlWithFavicon.length} chars HTML). Ready to refine or export.",
+                    isInProgress = true
+                )
                 snackbarHostState.showSnackbar("Website ready & saved: ${saved.title}")
             }.onFailure { err ->
+                coordinator.syncExternalTaskProgress(
+                    taskType = "BUILD_WEBSITE",
+                    title = pendingTitle,
+                    prompt = clean,
+                    progressSummary = "Build hit error: ${err.localizedMessage ?: "Error"}. Ready to retry.",
+                    isInProgress = true
+                )
                 snackbarHostState.showSnackbar("Build failed: ${err.localizedMessage ?: "Error"}")
             }
             isGenerating = false
@@ -176,10 +201,10 @@ fun WebsiteBuilderScreen(
             TopAppBar(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Language,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
+                        MyraaBrandIcon(
+                            size = 28.dp,
+                            contentDescription = "MYRAA Web Studio Icon",
+                            testTag = "web_studio_myraa_icon"
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Column {

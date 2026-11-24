@@ -15,7 +15,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -43,6 +45,7 @@ import kotlin.math.sin
 fun AnimatedAiOrb(
     companionState: CompanionState,
     rmsLevel: Float = 0.5f,
+    speechAmplitude: Float = 0f,
     modifier: Modifier = Modifier,
     size: Dp = 260.dp
 ) {
@@ -238,7 +241,8 @@ fun AnimatedAiOrb(
                 }
 
                 CompanionState.TALKING -> {
-                    val currentRadius = baseRadius * (1f + rmsLevel * 0.35f) * breathingScale
+                    val activeSpeechLevel = if (speechAmplitude > 0f) speechAmplitude else rmsLevel
+                    val currentRadius = baseRadius * (1f + activeSpeechLevel * 0.32f) * breathingScale
 
                     // Dynamic sound ripples
                     for (i in 1..2) {
@@ -273,6 +277,25 @@ fun AnimatedAiOrb(
                         center = center,
                         style = Stroke(width = 2.5.dp.toPx())
                     )
+
+                    // Synchronized mouth/lip-movement equalizer arc inside core
+                    val barCount = 7
+                    val barW = 4.dp.toPx()
+                    val spacing = 4.dp.toPx()
+                    val startX = center.x - (barCount * barW + (barCount - 1) * spacing) / 2f
+                    val ampLevel = activeSpeechLevel.coerceIn(0.12f, 1f)
+                    for (i in 0 until barCount) {
+                        val distCenter = kotlin.math.abs(i - barCount / 2) / (barCount / 2f)
+                        val envelope = 1f - distCenter * 0.5f
+                        val wave = 0.65f + 0.35f * sin(ringPhase * Math.PI * 4.0 + i * 0.85).toFloat()
+                        val h = maxOf(5.dp.toPx(), currentRadius * 0.65f * ampLevel * envelope * wave)
+                        drawRoundRect(
+                            color = Color.White.copy(alpha = 0.92f),
+                            topLeft = Offset(startX + i * (barW + spacing), center.y - h / 2f),
+                            size = Size(barW, h),
+                            cornerRadius = CornerRadius(barW / 2f)
+                        )
+                    }
                 }
 
                 CompanionState.ERROR -> {

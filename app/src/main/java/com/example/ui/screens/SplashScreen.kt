@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.MyraaConstants
 import com.example.ui.components.AnimatedAiOrb
+import com.example.ui.components.MyraaBrandIcon
 import com.example.ui.theme.CyanPrimary
 import com.example.ui.theme.DarkBackground
 import com.example.ui.theme.TextPrimary
@@ -74,10 +75,16 @@ fun SplashScreen(
                 .alpha(alpha.value)
                 .padding(24.dp)
         ) {
-            AnimatedAiOrb(
-                companionState = CompanionState.IDLE,
-                size = 200.dp
-            )
+            Box(contentAlignment = Alignment.Center) {
+                AnimatedAiOrb(
+                    companionState = CompanionState.IDLE,
+                    size = 210.dp
+                )
+                MyraaBrandIcon(
+                    size = 136.dp,
+                    testTag = "splash_myraa_icon"
+                )
+            }
 
             Spacer(modifier = Modifier.height(28.dp))
 

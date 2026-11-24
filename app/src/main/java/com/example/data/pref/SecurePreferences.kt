@@ -2,6 +2,8 @@ package com.example.data.pref
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.assistant.AssistantPersona
+import com.example.data.api.GeminiTtsParser
 import com.example.security.KeystoreSecurityVault
 
 class SecurePreferences(private val context: Context) {
@@ -28,6 +30,9 @@ class SecurePreferences(private val context: Context) {
         const val VOICE_PROVIDER_AUTO = "auto"
         const val VOICE_PROVIDER_GEMINI = "gemini"
         const val VOICE_PROVIDER_ELEVENLABS = "elevenlabs"
+
+        @Volatile
+        internal var disableBuildConfigFallbackForTests: Boolean = false
     }
 
     // --- GEMINI API ---
@@ -35,6 +40,7 @@ class SecurePreferences(private val context: Context) {
         val encrypted = prefs.getString("gemini_api_key_vault", "") ?: ""
         val decrypted = keystoreVault.decrypt(encrypted).trim()
         if (decrypted.isNotBlank()) return decrypted
+        if (disableBuildConfigFallbackForTests) return ""
 
         return try {
             val buildKey = com.example.BuildConfig.GEMINI_API_KEY
@@ -170,11 +176,73 @@ class SecurePreferences(private val context: Context) {
     }
 
     fun isNativeTtsFallbackEnabled(): Boolean {
-        return prefs.getBoolean("native_tts_fallback_enabled", true)
+        return prefs.getBoolean("native_tts_fallback_enabled", false)
     }
 
     fun setNativeTtsFallbackEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("native_tts_fallback_enabled", enabled).apply()
+    }
+
+    // --- DUAL ASSISTANT & GEMINI OFFICIAL TTS CONFIG ---
+    fun getActiveAssistant(): AssistantPersona {
+        return AssistantPersona.fromId(prefs.getString("active_assistant_persona", AssistantPersona.MYRAA.id))
+    }
+
+    fun setActiveAssistant(persona: AssistantPersona) {
+        prefs.edit().putString("active_assistant_persona", persona.id).apply()
+    }
+
+    fun getSelectedTtsModel(): String {
+        val saved = prefs.getString("selected_gemini_tts_model", GeminiTtsParser.MODEL_FAST_LITE)?.trim().orEmpty()
+        return saved.ifBlank { GeminiTtsParser.MODEL_FAST_LITE }
+    }
+
+    fun setSelectedTtsModel(model: String) {
+        val clean = model.trim().removePrefix("models/")
+        if (clean.isNotBlank()) {
+            prefs.edit().putString("selected_gemini_tts_model", clean).apply()
+        }
+    }
+
+    fun getMyraaVoiceName(): String {
+        return prefs.getString("myraa_gemini_voice_name", AssistantPersona.MYRAA.defaultVoiceName)
+            ?.trim().orEmpty().ifBlank { AssistantPersona.MYRAA.defaultVoiceName }
+    }
+
+    fun setMyraaVoiceName(voiceName: String) {
+        prefs.edit().putString("myraa_gemini_voice_name", voiceName.trim().ifBlank { AssistantPersona.MYRAA.defaultVoiceName }).apply()
+    }
+
+    fun getJarvisVoiceName(): String {
+        return prefs.getString("jarvis_gemini_voice_name", AssistantPersona.JARVIS.defaultVoiceName)
+            ?.trim().orEmpty().ifBlank { AssistantPersona.JARVIS.defaultVoiceName }
+    }
+
+    fun setJarvisVoiceName(voiceName: String) {
+        prefs.edit().putString("jarvis_gemini_voice_name", voiceName.trim().ifBlank { AssistantPersona.JARVIS.defaultVoiceName }).apply()
+    }
+
+    fun getVoiceNameForPersona(persona: AssistantPersona): String {
+        return when (persona) {
+            AssistantPersona.MYRAA -> getMyraaVoiceName()
+            AssistantPersona.JARVIS -> getJarvisVoiceName()
+        }
+    }
+
+    fun isTtsMuted(): Boolean {
+        return prefs.getBoolean("tts_output_muted", false)
+    }
+
+    fun setTtsMuted(muted: Boolean) {
+        prefs.edit().putBoolean("tts_output_muted", muted).apply()
+    }
+
+    fun isWakeWordEnabled(): Boolean {
+        return prefs.getBoolean("wake_word_hey_myraa_enabled", true)
+    }
+
+    fun setWakeWordEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("wake_word_hey_myraa_enabled", enabled).apply()
     }
 
     fun getSpeechSpeed(): Float {
@@ -182,7 +250,7 @@ class SecurePreferences(private val context: Context) {
     }
 
     fun setSpeechSpeed(speed: Float) {
-        prefs.edit().putFloat("speech_speed_rate", speed.coerceIn(0.5f, 2.0f)).apply()
+        prefs.edit().putFloat("speech_speed_rate", speed.coerceIn(0.65f, 1.8f)).apply()
     }
 
     // --- APP & ONBOARDING STATE ---

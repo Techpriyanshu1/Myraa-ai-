@@ -53,6 +53,9 @@ class VoiceRecognitionManager(
     @Volatile
     private var forceFinishUtterance = false
 
+    @Volatile
+    private var isSingleCaptureMode = false
+
     private val _companionState = MutableStateFlow(CompanionState.IDLE)
     val companionState: StateFlow<CompanionState> = _companionState.asStateFlow()
 
@@ -139,11 +142,36 @@ class VoiceRecognitionManager(
             handlePermissionRevoked()
             return
         }
+        isSingleCaptureMode = false
         isSessionActive = true
         isPaused = false
         forceFinishUtterance = false
         _errorMessage.value = null
         launchCaptureLoop()
+    }
+
+    /**
+     * Captures a single voice utterance (Push-to-Talk or post-"Hey Myraa" wake capture),
+     * yielding the mic automatically after the spoken response finishes.
+     */
+    fun startPushToTalkCapture(statusPrompt: String = "Listening (Push-to-Talk)...") {
+        if (!hasMicPermission()) {
+            handlePermissionRevoked()
+            return
+        }
+        isSingleCaptureMode = true
+        isSessionActive = true
+        isPaused = false
+        forceFinishUtterance = false
+        _errorMessage.value = null
+        _lastRecognizedText.value = statusPrompt
+        launchCaptureLoop()
+    }
+
+    fun releasePushToTalk() {
+        if (isSessionActive && _companionState.value == CompanionState.LISTENING) {
+            forceFinishUtterance = true
+        }
     }
 
     fun pauseListening() {
@@ -172,6 +200,7 @@ class VoiceRecognitionManager(
 
     fun stopContinuousListening() {
         isSessionActive = false
+        isSingleCaptureMode = false
         isPaused = false
         forceFinishUtterance = false
         stopCaptureLoop()
@@ -198,6 +227,14 @@ class VoiceRecognitionManager(
     }
 
     fun resumeListeningAfterSpeech() {
+        if (isSingleCaptureMode) {
+            isSingleCaptureMode = false
+            isSessionActive = false
+            isPaused = false
+            _companionState.value = CompanionState.IDLE
+            _rmsLevel.value = 0f
+            return
+        }
         if (!isSessionActive || isPaused) {
             _companionState.value = CompanionState.IDLE
             return
@@ -440,10 +477,15 @@ class VoiceRecognitionManager(
             } else if (wavReady != null && isSessionActive && !isPaused) {
                 _rmsLevel.value = 0f
                 _companionState.value = CompanionState.THINKING
-                _lastRecognizedText.value = "Sending voice directly to MYRAA..."
+                _lastRecognizedText.value = "Processing voice..."
                 withContext(Dispatchers.Main) {
                     onAudioCaptured(wavReady)
                 }
+            } else if (isSingleCaptureMode) {
+                isSingleCaptureMode = false
+                isSessionActive = false
+                _rmsLevel.value = 0f
+                _companionState.value = CompanionState.IDLE
             } else if (isSessionActive && !isPaused && _companionState.value == CompanionState.LISTENING) {
                 _rmsLevel.value = 0f
                 launchCaptureLoop(preferStandardMicSource)

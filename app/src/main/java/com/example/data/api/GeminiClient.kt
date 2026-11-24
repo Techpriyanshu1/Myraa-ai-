@@ -2,6 +2,9 @@ package com.example.data.api
 
 import android.util.Base64
 import android.util.Log
+import com.example.assistant.AssistantPersona
+import com.example.assistant.VoiceCommandRouter
+import com.example.assistant.VoiceRouteMatch
 import com.example.core.SharedHttpClient
 import com.example.memory.MemoryCoreManager
 import kotlinx.coroutines.Dispatchers
@@ -351,17 +354,61 @@ class GeminiClient {
         screenImageBase64: String? = null,
         memoryContext: String = "",
         screenContextSummary: String = "",
+        activeAssistant: AssistantPersona = AssistantPersona.MYRAA,
+        conversationContext: String = "",
+        sharedTaskSummary: String = "",
         onModelAutoUpdated: ((String) -> Unit)? = null
     ): ParsedCommand = withContext(Dispatchers.IO) {
         val trimmed = prompt.trim()
         if (trimmed.isEmpty()) {
+            val emptyGreeting = if (activeAssistant == AssistantPersona.JARVIS) {
+                "Jarvis online. Ready for your command."
+            } else {
+                "Main sun rahi hoon! Boliye, main aapki kya madad kar sakti hoon?"
+            }
             return@withContext ParsedCommand(
-                spokenResponse = "Main sun rahi hoon! Boliye, main aapki kya madad kar sakti hoon?",
+                spokenResponse = emptyGreeting,
                 actionType = "CHAT",
                 target = "",
                 rawPrompt = prompt,
                 intent = "greeting"
             )
+        }
+
+        // 0. Voice assistant switching & "Hey Myraa" wake detection
+        when (val route = VoiceCommandRouter.match(trimmed, activeAssistant)) {
+            is VoiceRouteMatch.SwitchToJarvis -> {
+                return@withContext ParsedCommand(
+                    spokenResponse = "Jarvis online. How can I help you?",
+                    actionType = "SWITCH_ASSISTANT",
+                    target = AssistantPersona.JARVIS.id,
+                    extraData = route.trailingCommand,
+                    rawPrompt = prompt,
+                    intent = "switch_assistant"
+                )
+            }
+            is VoiceRouteMatch.SwitchToMyraa -> {
+                return@withContext ParsedCommand(
+                    spokenResponse = "Yes, I'm listening!",
+                    actionType = "SWITCH_ASSISTANT",
+                    target = AssistantPersona.MYRAA.id,
+                    extraData = route.trailingCommand,
+                    rawPrompt = prompt,
+                    intent = "switch_assistant"
+                )
+            }
+            is VoiceRouteMatch.WakeWordHeyMyraa -> {
+                if (route.trailingCommand.isBlank()) {
+                    return@withContext ParsedCommand(
+                        spokenResponse = "Yes, I'm listening!",
+                        actionType = "WAKE_MYRAA",
+                        target = AssistantPersona.MYRAA.id,
+                        rawPrompt = prompt,
+                        intent = "wake_myraa"
+                    )
+                }
+            }
+            VoiceRouteMatch.None -> Unit
         }
 
         // Normalize wake-words: "Hey Myraa, open YouTube" -> "open YouTube"
@@ -373,7 +420,7 @@ class GeminiClient {
         // 2. Direct screen actions reflex (digital mouse clicks, virtual typing)
         parseScreenActionReflex(normalized, trimmed)?.let { return@withContext it }
 
-        // 3. Structured JSON Intelligence via Gemini with Mahi Persona + Multimodal Screen Vision
+        // 3. Structured JSON Intelligence via Gemini with Unified Shared Brain + Multimodal Screen Vision
         val cleanKey = apiKey.trim()
         var lastApiError: String? = null
         var firstActionableError: String? = null
@@ -392,7 +439,13 @@ class GeminiClient {
 
             var didLiveDiscovery = false
             val effectiveMemory = buildAuthoritativeMemoryBlock(memoryContext)
-            val systemPrompt = buildGeminiSystemPrompt(effectiveMemory, screenContextSummary)
+            val systemPrompt = buildGeminiSystemPrompt(
+                memoryBlock = effectiveMemory,
+                screenContextSummary = screenContextSummary,
+                activeAssistant = activeAssistant,
+                conversationContext = conversationContext,
+                sharedTaskSummary = sharedTaskSummary
+            )
 
             while (queue.isNotEmpty()) {
                 val model = queue.removeFirst()
@@ -517,12 +570,17 @@ class GeminiClient {
         }
 
         // 4. Fallback bilingual conversation engine (or report real Gemini error if key is present)
-        return@withContext intelligentConversationalEngine(trimmed, hasConfiguredKey = cleanKey.isNotBlank(), apiError = lastApiError)
+        return@withContext intelligentConversationalEngine(
+            text = trimmed,
+            hasConfiguredKey = cleanKey.isNotBlank(),
+            apiError = lastApiError,
+            activeAssistant = activeAssistant
+        )
     }
 
     /**
      * Direct Voice-to-Gemini Multimodal Audio understanding (NO Speech-to-Text intermediary!).
-     * Sends raw 16kHz WAV audio directly to Gemini so MYRAA understands Hindi, Hinglish, and English voice naturally.
+     * Sends raw 16kHz WAV audio directly to Gemini so MYRAA & JARVIS understand Hindi, Hinglish, and English voice naturally.
      */
     suspend fun interpretAudioCommand(
         audioWavBytes: ByteArray,
@@ -531,6 +589,9 @@ class GeminiClient {
         screenImageBase64: String? = null,
         memoryContext: String = "",
         screenContextSummary: String = "",
+        activeAssistant: AssistantPersona = AssistantPersona.MYRAA,
+        conversationContext: String = "",
+        sharedTaskSummary: String = "",
         onModelAutoUpdated: ((String) -> Unit)? = null
     ): ParsedCommand = withContext(Dispatchers.IO) {
         if (audioWavBytes.size < 100) {
@@ -573,7 +634,13 @@ class GeminiClient {
         var firstActionableError: String? = null
 
         val effectiveMemory = buildAuthoritativeMemoryBlock(memoryContext)
-        val systemPrompt = buildGeminiSystemPrompt(effectiveMemory, screenContextSummary) + "\n- Listen directly to the attached user voice audio, understand intent, put a concise summary of what they said in \"heardSummary\", and respond warmly."
+        val systemPrompt = buildGeminiSystemPrompt(
+            memoryBlock = effectiveMemory,
+            screenContextSummary = screenContextSummary,
+            activeAssistant = activeAssistant,
+            conversationContext = conversationContext,
+            sharedTaskSummary = sharedTaskSummary
+        ) + "\n- Listen directly to the attached user voice audio, put an exact transcript of what they said in \"heardSummary\", and respond in character."
 
         while (queue.isNotEmpty()) {
             val model = queue.removeFirst()
@@ -652,11 +719,52 @@ class GeminiClient {
                                     onModelAutoUpdated?.invoke(model)
                                 }
                                 val heard = structured.heardSummary.ifBlank { "Voice command" }
-                                val refined = if (structured.actionType == "CHAT" && heard != "Voice command") {
-                                    val stripped = stripWakeWords(heard)
-                                    parseDeviceHardwareReflex(stripped, heard) ?: parseScreenActionReflex(stripped, heard) ?: structured.copy(rawPrompt = heard)
-                                } else {
-                                    structured.copy(rawPrompt = heard)
+                                val routeMatch = if (heard != "Voice command") {
+                                    VoiceCommandRouter.match(heard, activeAssistant)
+                                } else VoiceRouteMatch.None
+
+                                val refined = when (routeMatch) {
+                                    is VoiceRouteMatch.SwitchToJarvis -> ParsedCommand(
+                                        spokenResponse = "Jarvis online. How can I help you?",
+                                        actionType = "SWITCH_ASSISTANT",
+                                        target = AssistantPersona.JARVIS.id,
+                                        extraData = routeMatch.trailingCommand,
+                                        rawPrompt = heard,
+                                        intent = "switch_assistant",
+                                        heardSummary = heard
+                                    )
+                                    is VoiceRouteMatch.SwitchToMyraa -> ParsedCommand(
+                                        spokenResponse = "Yes, I'm listening!",
+                                        actionType = "SWITCH_ASSISTANT",
+                                        target = AssistantPersona.MYRAA.id,
+                                        extraData = routeMatch.trailingCommand,
+                                        rawPrompt = heard,
+                                        intent = "switch_assistant",
+                                        heardSummary = heard
+                                    )
+                                    is VoiceRouteMatch.WakeWordHeyMyraa -> if (routeMatch.trailingCommand.isBlank()) {
+                                        ParsedCommand(
+                                            spokenResponse = "Yes, I'm listening!",
+                                            actionType = "WAKE_MYRAA",
+                                            target = AssistantPersona.MYRAA.id,
+                                            rawPrompt = heard,
+                                            intent = "wake_myraa",
+                                            heardSummary = heard
+                                        )
+                                    } else {
+                                        val stripped = stripWakeWords(heard)
+                                        parseDeviceHardwareReflex(stripped, heard)
+                                            ?: parseScreenActionReflex(stripped, heard)
+                                            ?: structured.copy(rawPrompt = heard)
+                                    }
+                                    VoiceRouteMatch.None -> if (structured.actionType == "CHAT" && heard != "Voice command") {
+                                        val stripped = stripWakeWords(heard)
+                                        parseDeviceHardwareReflex(stripped, heard)
+                                            ?: parseScreenActionReflex(stripped, heard)
+                                            ?: structured.copy(rawPrompt = heard)
+                                    } else {
+                                        structured.copy(rawPrompt = heard)
+                                    }
                                 }
                                 Log.i("GeminiClient", "Direct Audio JSON parsed via $model -> ${refined.actionType} ($heard)")
                                 return@withContext refined
@@ -731,29 +839,50 @@ class GeminiClient {
         }
     }
 
-    private fun buildGeminiSystemPrompt(memoryBlock: String, screenContextSummary: String = ""): String {
+    private fun buildGeminiSystemPrompt(
+        memoryBlock: String,
+        screenContextSummary: String = "",
+        activeAssistant: AssistantPersona = AssistantPersona.MYRAA,
+        conversationContext: String = "",
+        sharedTaskSummary: String = ""
+    ): String {
+        val personaDirective = when (activeAssistant) {
+            AssistantPersona.JARVIS ->
+                "You are JARVIS, a futuristic, hyper-capable, composed tactical AI assistant operating on the shared MYRAA+JARVIS unified brain. Speak crisply and professionally in English or matching Hinglish, never resetting ongoing work."
+            AssistantPersona.MYRAA ->
+                "You are MYRAA AI, a warm, loving, fast Indian AI smartphone companion operating on the shared MYRAA+JARVIS unified brain. Speak naturally in Hindi, Hinglish, or English."
+        }
         val screenSection = if (screenContextSummary.isNotBlank()) {
             "\n[CURRENT ACTIVE SCREEN UI]:\n$screenContextSummary\n"
         } else ""
+        val taskSection = if (sharedTaskSummary.isNotBlank()) {
+            "\n[SHARED ACTIVE TASK (PRESERVED ACROSS MYRAA <-> JARVIS SWITCHES)]:\n$sharedTaskSummary\n"
+        } else ""
+        val historySection = if (conversationContext.isNotBlank()) {
+            "\n[SHARED CONVERSATION HISTORY]:\n$conversationContext\n"
+        } else ""
+
         return """
-            You are MYRAA AI, a warm, loving, fast Indian AI smartphone assistant (Mahi voice).
-            $memoryBlock$screenSection
+            $personaDirective
+            $memoryBlock$taskSection$historySection$screenSection
             Reply ONLY with valid raw JSON:
             {
               "heardSummary": "short user transcript",
-              "intent": "open_app|youtube_search|build_website|open_settings|open_camera|open_calculator|open_clock|flashlight|volume|accessibility|screen_click|screen_type|web_search|dial|pause_listening|resume_listening|stop_ai|list_apps|show_history|chat",
-              "actionType": "OPEN_APP|YOUTUBE_SEARCH|BUILD_WEBSITE|OPEN_SETTINGS|OPEN_CAMERA|OPEN_CALCULATOR|OPEN_CLOCK|FLASHLIGHT|VOLUME|ACCESSIBILITY|SCREEN_CLICK|SCREEN_TYPE|WEB_SEARCH|DIAL|PAUSE_LISTENING|RESUME_LISTENING|STOP_AI|LIST_APPS|SHOW_HISTORY|CHAT",
-              "target": "app name, website prompt, YouTube query, setting (wifi|bluetooth|display|sound|location|app|notifications|settings), number, accessibility (home|back|scroll_down|scroll_up|lock), or search query",
-              "extraData": "text to type or extra info",
+              "intent": "open_app|youtube_search|build_website|open_settings|open_camera|open_calculator|open_clock|flashlight|volume|accessibility|screen_click|screen_type|web_search|dial|pause_listening|resume_listening|stop_ai|list_apps|show_history|switch_assistant|wake_myraa|chat",
+              "actionType": "OPEN_APP|YOUTUBE_SEARCH|BUILD_WEBSITE|OPEN_SETTINGS|OPEN_CAMERA|OPEN_CALCULATOR|OPEN_CLOCK|FLASHLIGHT|VOLUME|ACCESSIBILITY|SCREEN_CLICK|SCREEN_TYPE|WEB_SEARCH|DIAL|PAUSE_LISTENING|RESUME_LISTENING|STOP_AI|LIST_APPS|SHOW_HISTORY|SWITCH_ASSISTANT|WAKE_MYRAA|CHAT",
+              "target": "app name, website prompt, YouTube query, assistant ('jarvis'|'myraa'), setting (wifi|bluetooth|display|sound|location|app|notifications|settings), number, accessibility (home|back|scroll_down|scroll_up|lock), or search query",
+              "extraData": "text to type or trailing command",
               "riskLevel": "LOW|MEDIUM|HIGH",
               "requiresConfirmation": false,
-              "spokenResponse": "Crisp natural 1-sentence reply in user's Hindi/Hinglish/English language (<= 12 words, plain text, no markdown/emojis)"
+              "spokenResponse": "Natural expressive 1-2 sentence reply in user's Hindi/Hinglish/English language (<= 22 words, plain text, no markdown/emojis)"
             }
             RULES:
             - Honor Permanent Core Memory first.
-            - Use BUILD_WEBSITE for building/designing websites; YOUTUBE_SEARCH for songs/videos on YouTube; ACCESSIBILITY ("scroll_down"/"scroll_up") for shorts/reels; SCREEN_CLICK/SCREEN_TYPE for visible UI.
+            - Use SWITCH_ASSISTANT with target="jarvis" if user asks to switch to/call Jarvis; target="myraa" to switch back to Myraa.
+            - Use BUILD_WEBSITE for building/designing/updating websites; YOUTUBE_SEARCH for songs/videos on YouTube; ACCESSIBILITY ("scroll_down"/"scroll_up") for shorts/reels; SCREEN_CLICK/SCREEN_TYPE for visible UI.
+            - Continue any shared active task seamlessly without asking the user to re-explain it.
             - Set requiresConfirmation=true, riskLevel="HIGH" for lock/delete/uninstall/payment.
-            - Keep spokenResponse under 12 words for instant voice.
+            - Keep spokenResponse concise, natural, and punctuation-clean for low-latency streaming voice.
         """.trimIndent()
     }
 
@@ -1364,7 +1493,8 @@ class GeminiClient {
     private fun intelligentConversationalEngine(
         text: String,
         hasConfiguredKey: Boolean = false,
-        apiError: String? = null
+        apiError: String? = null,
+        activeAssistant: AssistantPersona = AssistantPersona.MYRAA
     ): ParsedCommand {
         val lower = text.lowercase().trim()
 
@@ -1378,17 +1508,29 @@ class GeminiClient {
 
                 lower.contains("who are you") || lower.contains("tum kaun ho") || lower.contains("aap kaun ho") ||
                     lower.contains("your name") || lower.contains("tera naam") || lower.contains("apna naam batao") ->
-                    "Namaste! Main Myraa hoon, aapki personal AI assistant. Main Hindi, Hinglish aur English me baat aur smartphone automation me madad karti hoon."
+                    if (activeAssistant == AssistantPersona.JARVIS) {
+                        "I am JARVIS, your futuristic tactical AI system connected to our unified brain with MYRAA."
+                    } else {
+                        "Namaste! Main Myraa hoon, aapki personal AI assistant. Main Hindi, Hinglish aur English me baat aur smartphone automation me madad karti hoon."
+                    }
 
                 lower.contains("how are you") || lower.contains("kaise ho") || lower.contains("kya haal") ||
                     lower.contains("kaisi ho") || lower.contains("kaisa chal raha") ->
-                    "Main bilkul theek hoon! Aap bataiye, aaj main aapki kya madad kar sakti hoon?"
+                    if (activeAssistant == AssistantPersona.JARVIS) {
+                        "All core systems are online and ready. What task should we execute next?"
+                    } else {
+                        "Main bilkul theek hoon! Aap bataiye, aaj main aapki kya madad kar sakti hoon?"
+                    }
 
                 lower.contains("kya kar sakti ho") || lower.contains("what can you do") || lower.contains("features") || lower.contains("madad") ->
                     "Main apps launch kar sakti hoon, device settings, camera, calculator aur clock open kar sakti hoon, aur Gemini AI ke saath natural baat kar sakti hoon."
 
                 lower.contains("namaste") || lower.contains("hello") || lower.contains("hi") || lower.contains("hey") || lower.contains("suno") ->
-                    "Namaste! Main active hoon aur sun rahi hoon. Boliye kya kaam hai?"
+                    if (activeAssistant == AssistantPersona.JARVIS) {
+                        "Jarvis online. How can I help you?"
+                    } else {
+                        "Namaste! Main active hoon aur sun rahi hoon. Boliye kya kaam hai?"
+                    }
 
                 lower.contains("thank") || lower.contains("dhanyawad") || lower.contains("shukriya") ->
                     "Aapka swagat hai! Hamesha madad ke liye taiyyar hoon."

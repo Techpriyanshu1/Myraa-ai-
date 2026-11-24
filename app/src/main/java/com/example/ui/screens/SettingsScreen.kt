@@ -8,6 +8,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,13 +22,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
@@ -54,6 +53,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -61,15 +61,16 @@ import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -87,13 +88,17 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.agents.AgentFleetManager
+import com.example.assistant.AssistantPersona
 import com.example.data.api.ConnectionTestResult
-import com.example.data.api.ElevenLabsClient
 import com.example.data.api.GeminiClient
+import com.example.data.api.GeminiTtsParser
 import com.example.data.api.VoiceTestResult
 import com.example.data.pref.SecurePreferences
+import com.example.ui.components.MyraaBrandIcon
+import com.example.ui.components.TtsDiagnosticPanel
 import com.example.voice.MyraaSessionCoordinator
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -113,7 +118,7 @@ fun SettingsScreen(
     val coordinator = remember(context) { MyraaSessionCoordinator.getInstance(context) }
     val prefs = coordinator.prefs
     val geminiClient = remember { GeminiClient() }
-    val elevenLabsClient = remember { ElevenLabsClient(context) }
+    val elevenLabsClient = coordinator.elevenLabsClient
     val fleetManager = remember { AgentFleetManager.getInstance(context, prefs) }
 
     var geminiKey by remember { mutableStateOf(prefs.getGeminiApiKey()) }
@@ -130,10 +135,19 @@ fun SettingsScreen(
     var firstVoiceProvider by remember { mutableStateOf(prefs.getFirstConfiguredVoiceProvider()) }
     var isTestingVoice by remember { mutableStateOf(false) }
     var voiceTestResult by remember { mutableStateOf<VoiceTestResult?>(null) }
-    var isUnlimitedBackupVoice by remember { mutableStateOf(prefs.isNativeTtsFallbackEnabled()) }
+
+    var selectedTtsModel by remember { mutableStateOf(prefs.getSelectedTtsModel()) }
+    var myraaVoice by remember { mutableStateOf(prefs.getMyraaVoiceName()) }
+    var jarvisVoice by remember { mutableStateOf(prefs.getJarvisVoiceName()) }
+    var speechSpeed by remember { mutableFloatStateOf(prefs.getSpeechSpeed()) }
 
     var isOverlayEnabled by remember { mutableStateOf(prefs.isOverlayEnabled()) }
     var isContinuousListening by remember { mutableStateOf(prefs.isContinuousListeningEnabled()) }
+
+    val isWakeWordEnabled by coordinator.isWakeWordEnabled.collectAsState()
+    val isTtsMuted by coordinator.isTtsMuted.collectAsState()
+    val ttsDiagnostics by coordinator.ttsDiagnostics.collectAsState()
+    val activeAssistant by coordinator.activeAssistant.collectAsState()
 
     val isBossVoiceEnrolled by coordinator.isBossVoiceEnrolled.collectAsState()
     val isBossVoiceGuardEnabled by coordinator.isBossVoiceGuardEnabled.collectAsState()
@@ -149,14 +163,6 @@ fun SettingsScreen(
     }
 
     var savedMessage by remember { mutableStateOf<String?>(null) }
-
-    DisposableEffect(Unit) {
-        onDispose { elevenLabsClient.shutdown() }
-    }
-
-    val voices = listOf(
-        Pair("Mahi (Default Indian Conversational)", SecurePreferences.VOICE_MAHI)
-    )
     val colors = MaterialTheme.colorScheme
 
     Scaffold(
@@ -259,6 +265,12 @@ fun SettingsScreen(
                         icon = Icons.Default.Info,
                         title = "About MYRAA AI",
                         subtitle = "Product identity, architecture specs & version details",
+                        leadingBadge = {
+                            MyraaBrandIcon(
+                                size = 36.dp,
+                                testTag = "settings_myraa_icon"
+                            )
+                        },
                         onClick = onNavigateToAbout
                     )
                 }
@@ -530,7 +542,7 @@ fun SettingsScreen(
                 }
             }
 
-            // Pure AI Voice Configuration (Zero Android TTS)
+            // Official Gemini Streaming TTS & Dual Voices (MYRAA + JARVIS)
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
@@ -546,7 +558,7 @@ fun SettingsScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Gemini Neural AI Voice (Zero Android TTS)",
+                            text = "Gemini Streaming TTS & Dual Voices",
                             style = MaterialTheme.typography.titleMedium,
                             color = colors.onSurface,
                             fontWeight = FontWeight.Bold
@@ -555,12 +567,132 @@ fun SettingsScreen(
 
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Aapki Gemini API key se hi Mahi AI Voice automatically chalti hai — kisi extra voice API ki zaroorat nahi hai.",
+                        text = "Official Google Gemini streaming PCM speech (Hindi, English & Hinglish) subject to your Gemini API key quota — zero robotic Android TTS.",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant
                     )
 
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Text(
+                        text = "Official TTS Model",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(
+                            GeminiTtsParser.MODEL_FAST_LITE to "3.8 Flash Lite (Fast)",
+                            GeminiTtsParser.MODEL_EXPRESSIVE to "3.8 Flash (HD)",
+                            GeminiTtsParser.MODEL_PREVIEW_FALLBACK to "2.5 Flash Preview"
+                        ).forEach { (modelId, label) ->
+                            FilterChip(
+                                selected = selectedTtsModel == modelId,
+                                onClick = {
+                                    selectedTtsModel = modelId
+                                    prefs.setSelectedTtsModel(modelId)
+                                },
+                                label = { Text(label) },
+                                modifier = Modifier.testTag("settings_tts_model_$modelId")
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Text(
+                        text = "MYRAA Voice Preset",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        GeminiTtsParser.MYRAA_VOICES.forEach { v ->
+                            FilterChip(
+                                selected = myraaVoice == v,
+                                onClick = {
+                                    myraaVoice = v
+                                    prefs.setMyraaVoiceName(v)
+                                },
+                                label = { Text(v) },
+                                modifier = Modifier.testTag("settings_myraa_voice_$v")
+                            )
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = "JARVIS Voice Preset",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        GeminiTtsParser.JARVIS_VOICES.forEach { v ->
+                            FilterChip(
+                                selected = jarvisVoice == v,
+                                onClick = {
+                                    jarvisVoice = v
+                                    prefs.setJarvisVoiceName(v)
+                                },
+                                label = { Text(v) },
+                                modifier = Modifier.testTag("settings_jarvis_voice_$v")
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    val speedRounded = (speechSpeed * 100f).roundToInt() / 100f
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Speaking Speed",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.onSurface
+                        )
+                        Text(
+                            text = "${speedRounded}x",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = colors.primary
+                        )
+                    }
+                    Slider(
+                        value = speechSpeed,
+                        onValueChange = {
+                            speechSpeed = it
+                            prefs.setSpeechSpeed(it)
+                        },
+                        valueRange = 0.75f..1.50f,
+                        steps = 5,
+                        modifier = Modifier.testTag("settings_speech_speed_slider")
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
 
                     Row(
                         modifier = Modifier
@@ -573,63 +705,62 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                             Text(
-                                text = "Unlimited Zero-Error Backup Voice",
+                                text = "Hey Myraa Wake Word (On-Device)",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = colors.onSurface
                             )
                             Text(
-                                text = "Gemini free limit (429/409) aane par bina ruke turant Indian HD Voice me answer bolegi.",
+                                text = "Detects 'Hey Myraa' & 'Switch to Jarvis' locally without sending standby audio to cloud.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurfaceVariant
                             )
                         }
                         Switch(
-                            checked = isUnlimitedBackupVoice,
+                            checked = isWakeWordEnabled,
                             onCheckedChange = { enabled ->
-                                isUnlimitedBackupVoice = enabled
-                                prefs.setNativeTtsFallbackEnabled(enabled)
+                                coordinator.setWakeWordEnabled(enabled)
                             },
-                            modifier = Modifier.testTag("settings_unlimited_backup_voice_switch")
+                            modifier = Modifier.testTag("settings_wake_word_switch")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.small)
+                            .background(colors.surfaceContainerHigh)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "Mute Voice Output",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.onSurface
+                            )
+                            Text(
+                                text = "Silence spoken TTS playback while keeping text responses active.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = isTtsMuted,
+                            onCheckedChange = { muted ->
+                                if (muted != isTtsMuted) {
+                                    coordinator.toggleTtsMute()
+                                }
+                            },
+                            modifier = Modifier.testTag("settings_mute_tts_switch")
                         )
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
-
-                    voices.forEach { (name, id) ->
-                        val isSelected = selectedVoiceId == id
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 4.dp)
-                                .clip(MaterialTheme.shapes.small)
-                                .background(if (isSelected) colors.primaryContainer else colors.surfaceContainerHigh)
-                                .border(
-                                    1.dp,
-                                    if (isSelected) colors.primary else colors.outlineVariant,
-                                    MaterialTheme.shapes.small
-                                )
-                                .clickable { selectedVoiceId = id }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = name,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = if (isSelected) colors.onPrimaryContainer else colors.onSurface,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                            )
-                            if (isSelected) {
-                                Icon(
-                                    imageVector = Icons.Default.Check,
-                                    contentDescription = null,
-                                    tint = colors.onPrimaryContainer,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    }
 
                     var showOptionalElevenLabs by remember { mutableStateOf(voiceKey.isNotBlank()) }
                     Row(
@@ -660,7 +791,7 @@ fun SettingsScreen(
                                 .fillMaxWidth()
                                 .testTag("settings_voice_key"),
                             label = { Text("ElevenLabs API Key (Optional)") },
-                            placeholder = { Text("sk_... (leave blank for Gemini Neural AI Voice)") },
+                            placeholder = { Text("sk_... (leave blank for Gemini Neural TTS)") },
                             visualTransformation = if (showVoiceKey) VisualTransformation.None else PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                             trailingIcon = {
@@ -745,13 +876,28 @@ fun SettingsScreen(
                             isTestingVoice = true
                             voiceTestResult = null
                             val cleanVoiceKey = voiceKey.trim()
+                            prefs.setGeminiApiKey(geminiKey.trim())
                             prefs.setVoiceApiKey(cleanVoiceKey)
                             prefs.setSelectedVoiceId(selectedVoiceId)
                             prefs.setVoiceProviderMode(selectedVoiceProviderMode)
+                            prefs.setSelectedTtsModel(selectedTtsModel)
+                            prefs.setMyraaVoiceName(myraaVoice)
+                            prefs.setJarvisVoiceName(jarvisVoice)
+                            prefs.setSpeechSpeed(speechSpeed)
                             firstVoiceProvider = prefs.getFirstConfiguredVoiceProvider()
                             coordinator.refreshVoiceProviderState()
+                            val activeVoice = if (activeAssistant == AssistantPersona.JARVIS) jarvisVoice else myraaVoice
                             coroutineScope.launch {
-                                val res = elevenLabsClient.testVoiceConnection(cleanVoiceKey, selectedVoiceId)
+                                val res = elevenLabsClient.testGeminiTtsDiagnostic(
+                                    apiKey = geminiKey.trim(),
+                                    modelId = selectedTtsModel,
+                                    voiceName = activeVoice,
+                                    sampleText = if (activeAssistant == AssistantPersona.JARVIS) {
+                                        "Jarvis online. Gemini streaming TTS diagnostics verified."
+                                    } else {
+                                        "Namaste! Main Myraa hoon, Gemini streaming TTS ready hai."
+                                    }
+                                )
                                 voiceTestResult = res
                                 if (res is VoiceTestResult.Success) {
                                     fleetManager.clearAgentError("mahi_voice_output")
@@ -769,11 +915,11 @@ fun SettingsScreen(
                         if (isTestingVoice) {
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Testing Mahi Voice...")
+                            Text("Testing ${activeAssistant.displayName} Stream...")
                         } else {
                             Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Test AI Mahi Voice", fontWeight = FontWeight.Bold)
+                            Text("Test ${activeAssistant.displayName} Gemini TTS", fontWeight = FontWeight.Bold)
                         }
                     }
 
@@ -808,6 +954,27 @@ fun SettingsScreen(
                     }
                 }
             }
+
+            TtsDiagnosticPanel(
+                diagnostics = ttsDiagnostics,
+                onRetryClick = { coordinator.retryLastSpeech() },
+                onTestClick = {
+                    if (!isTestingVoice) {
+                        isTestingVoice = true
+                        prefs.setGeminiApiKey(geminiKey.trim())
+                        prefs.setSelectedTtsModel(selectedTtsModel)
+                        val activeVoice = if (activeAssistant == AssistantPersona.JARVIS) jarvisVoice else myraaVoice
+                        coroutineScope.launch {
+                            voiceTestResult = elevenLabsClient.testGeminiTtsDiagnostic(
+                                apiKey = geminiKey.trim(),
+                                modelId = selectedTtsModel,
+                                voiceName = activeVoice
+                            )
+                            isTestingVoice = false
+                        }
+                    }
+                }
+            )
 
             // Behavior & Overlay
             Card(
@@ -888,6 +1055,10 @@ fun SettingsScreen(
                     prefs.setVoiceApiKey(voiceKey.trim())
                     prefs.setSelectedVoiceId(selectedVoiceId)
                     prefs.setVoiceProviderMode(selectedVoiceProviderMode)
+                    prefs.setSelectedTtsModel(selectedTtsModel)
+                    prefs.setMyraaVoiceName(myraaVoice)
+                    prefs.setJarvisVoiceName(jarvisVoice)
+                    prefs.setSpeechSpeed(speechSpeed)
                     firstVoiceProvider = prefs.getFirstConfiguredVoiceProvider()
                     coordinator.refreshVoiceProviderState()
                     prefs.setOverlayEnabled(isOverlayEnabled)
@@ -945,6 +1116,7 @@ private fun SettingsNavRow(
     icon: ImageVector,
     title: String,
     subtitle: String,
+    leadingBadge: (@Composable () -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
@@ -956,19 +1128,23 @@ private fun SettingsNavRow(
             .padding(horizontal = 8.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(colors.primaryContainer),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = colors.onPrimaryContainer,
-                modifier = Modifier.size(18.dp)
-            )
+        if (leadingBadge != null) {
+            leadingBadge()
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(colors.primaryContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = colors.onPrimaryContainer,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
 
         Spacer(modifier = Modifier.width(12.dp))

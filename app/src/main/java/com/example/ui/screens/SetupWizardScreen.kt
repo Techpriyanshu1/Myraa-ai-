@@ -100,6 +100,7 @@ import com.example.data.api.VoiceTestResult
 import com.example.data.pref.SecurePreferences
 import com.example.service.MyraaAccessibilityService
 import com.example.ui.components.AnimatedAiOrb
+import com.example.ui.components.MyraaBrandIcon
 import com.example.ui.theme.AuroraEmerald
 import com.example.ui.theme.AuroraPink
 import com.example.ui.theme.CardGlowBorder
@@ -219,10 +220,16 @@ fun SetupWizardScreen(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             // Compact Glowing Hero Header
-            AnimatedAiOrb(
-                companionState = if (isTestingGemini) CompanionState.THINKING else CompanionState.IDLE,
-                size = 94.dp
-            )
+            Box(contentAlignment = Alignment.Center) {
+                AnimatedAiOrb(
+                    companionState = if (isTestingGemini) CompanionState.THINKING else CompanionState.IDLE,
+                    size = 104.dp
+                )
+                MyraaBrandIcon(
+                    size = 76.dp,
+                    testTag = "setup_myraa_icon"
+                )
+            }
 
             Spacer(modifier = Modifier.height(10.dp))
 

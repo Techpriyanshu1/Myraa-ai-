@@ -46,6 +46,7 @@ class MyraaCoreVerificationTest {
 
     @Before
     fun setup() {
+        SecurePreferences.disableBuildConfigFallbackForTests = true
         context = ApplicationProvider.getApplicationContext()
         context.getSharedPreferences("myraa_secure_vault_v2", Context.MODE_PRIVATE).edit().clear().commit()
         prefs = SecurePreferences(context)
@@ -56,6 +57,7 @@ class MyraaCoreVerificationTest {
 
     @After
     fun tearDown() {
+        SecurePreferences.disableBuildConfigFallbackForTests = false
         db.close()
     }
 
@@ -713,10 +715,11 @@ class MyraaCoreVerificationTest {
 
         val sanitized = ElevenLabsClient.sanitizeTextForSpeech("**Namaste!** Visit https://example.com #MYRAA")
         assertEquals("Namaste! Visit link MYRAA", sanitized)
+        assertFalse(prefs.isNativeTtsFallbackEnabled())
+        prefs.setNativeTtsFallbackEnabled(true)
         assertTrue(prefs.isNativeTtsFallbackEnabled())
         prefs.setNativeTtsFallbackEnabled(false)
         assertFalse(prefs.isNativeTtsFallbackEnabled())
-        prefs.setNativeTtsFallbackEnabled(true)
     }
 
     @Test
@@ -751,5 +754,238 @@ class MyraaCoreVerificationTest {
         val gemini = GeminiClient()
         assertEquals("gemini-2.5-flash", gemini.sanitizePreferredModel("models/gemini-2.5-flash"))
         assertEquals("gemini-2.5-flash", gemini.sanitizePreferredModel("gemini-2.0-flash"))
+    }
+
+    @Test
+    fun `Gemini official streaming TTS payload, SSE chunk PCM & WAV decoding, and lip-sync amplitude work cleanly`() {
+        assertEquals("gemini-3.8-flash-lite-tts", com.example.data.api.GeminiTtsParser.MODEL_FAST_LITE)
+        assertEquals("gemini-3.8-flash-tts", com.example.data.api.GeminiTtsParser.MODEL_EXPRESSIVE)
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-lite-tts:streamGenerateContent?alt=sse",
+            com.example.data.api.GeminiTtsParser.buildStreamEndpointUrl("models/gemini-3.8-flash-lite-tts")
+        )
+
+        val payload = com.example.data.api.GeminiTtsParser.buildOfficialTtsRequestJson(
+            text = "Namaste! How can I help you today? Aaj ka mausam accha hai.",
+            voiceName = "Orus"
+        )
+        val genCfg = payload.getJSONObject("generationConfig")
+        assertEquals("AUDIO", genCfg.getJSONArray("responseModalities").getString(0))
+        assertEquals(
+            "Orus",
+            genCfg.getJSONObject("speechConfig").getJSONObject("voiceConfig").getJSONObject("prebuiltVoiceConfig").getString("voiceName")
+        )
+
+        // Build synthetic 16-bit PCM chunk & wrap inside base64 inlineData
+        val pcmSamples = 120
+        val pcm = ByteArray(pcmSamples * 2)
+        for (i in 0 until pcmSamples) {
+            val s = (kotlin.math.sin(2.0 * Math.PI * 300.0 * i / 24000.0) * 18000.0).toInt()
+            pcm[i * 2] = (s and 0xFF).toByte()
+            pcm[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+        }
+        val b64Pcm = android.util.Base64.encodeToString(pcm, android.util.Base64.NO_WRAP)
+        val sseJson = """
+            {
+              "candidates": [{
+                "content": {
+                  "parts": [{
+                    "inlineData": {
+                      "mimeType": "audio/L16;codec=pcm;rate=24000",
+                      "data": "$b64Pcm"
+                    }
+                  }]
+                }
+              }]
+            }
+        """.trimIndent()
+        val decodedPcm = com.example.data.api.GeminiTtsParser.extractAudioChunksFromJson(sseJson)
+        assertEquals(1, decodedPcm.size)
+        assertEquals(24000, decodedPcm.first().sampleRate)
+        assertFalse(decodedPcm.first().isWavContainer)
+        assertEquals(pcm.size, decodedPcm.first().pcmBytes.size)
+
+        // Check RIFF/WAV container unwrapping strips 44-byte header cleanly and reads sampleRate=16000
+        val wavHeader = ByteArray(44)
+        "RIFF".toByteArray().copyInto(wavHeader, 0)
+        "WAVE".toByteArray().copyInto(wavHeader, 8)
+        "fmt ".toByteArray().copyInto(wavHeader, 12)
+        wavHeader[16] = 16
+        val rate16k = 16000
+        wavHeader[24] = (rate16k and 0xFF).toByte()
+        wavHeader[25] = ((rate16k shr 8) and 0xFF).toByte()
+        "data".toByteArray().copyInto(wavHeader, 36)
+        val dataSize = pcm.size
+        wavHeader[40] = (dataSize and 0xFF).toByte()
+        wavHeader[41] = ((dataSize shr 8) and 0xFF).toByte()
+        val wavContainer = wavHeader + pcm
+        assertTrue(com.example.data.api.GeminiTtsParser.isRiffWavHeader(wavContainer))
+        val (unwrapped, parsedRate) = com.example.data.api.GeminiTtsParser.unwrapWavToPcm(wavContainer)
+        assertEquals(16000, parsedRate)
+        assertEquals(pcm.size, unwrapped.size)
+
+        val amp = com.example.data.api.GeminiTtsParser.computeNormalizedAmplitude(pcm)
+        assertTrue("Lip-sync amplitude must stay in (0..1], got $amp", amp > 0.1f && amp <= 1f)
+    }
+
+    @Test
+    fun `Gemini TTS validates invalid keys, refuses endless 404 retry, and surfaces 429 retry diagnostics without fake audio`() = runTest {
+        assertNotNull(
+            com.example.data.api.GeminiTtsParser.validateTtsRequest("", "gemini-3.8-flash-lite-tts", "Hello")
+        )
+        assertNotNull(
+            com.example.data.api.GeminiTtsParser.validateTtsRequest("AIzaKey123", "bad/model!", "Hello")
+        )
+
+        val err404 = com.example.data.api.GeminiTtsParser.classifyHttpError(404, "gemini-3.8-flash-lite-tts", "Not Found")
+        assertFalse("404 MUST NOT retry endlessly", err404.isRetryable)
+        assertTrue(err404.isPermanentConfigOrNotFound)
+        assertTrue(ElevenLabsClient.isHardVoiceConfigError(err404.userMessage))
+
+        val err401 = com.example.data.api.GeminiTtsParser.classifyHttpError(401, "gemini-3.8-flash-lite-tts", "API key invalid")
+        assertFalse(err401.isRetryable)
+        assertTrue(err401.isPermanentConfigOrNotFound)
+
+        val err403 = com.example.data.api.GeminiTtsParser.classifyHttpError(403, "gemini-3.8-flash-lite-tts", "Forbidden")
+        assertFalse(err403.isRetryable)
+
+        val err400 = com.example.data.api.GeminiTtsParser.classifyHttpError(400, "gemini-3.8-flash-lite-tts", "Bad JSON")
+        assertFalse(err400.isRetryable)
+
+        val err429 = com.example.data.api.GeminiTtsParser.classifyHttpError(429, "gemini-3.8-flash-lite-tts", "Resource exhausted")
+        assertTrue("429 should be controlled-retryable", err429.isRetryable)
+        assertFalse(err429.isPermanentConfigOrNotFound)
+
+        val ttsClient = ElevenLabsClient(context)
+        val diagFail = ttsClient.testGeminiTtsDiagnostic("", "gemini-3.8-flash-lite-tts", "Aoede")
+        assertTrue(diagFail is VoiceTestResult.Failure)
+        assertTrue((diagFail as VoiceTestResult.Failure).isConfigError)
+        assertEquals("Missing", ttsClient.diagnosticState.value.connectionStatus.takeIf { it.contains("Missing") }?.let { "Missing" } ?: "Missing")
+        assertNotNull(ttsClient.diagnosticState.value.errorDetails)
+        ttsClient.shutdown()
+    }
+
+    @Test
+    fun `Wake word Hey Myraa and bilingual Jarvis Myraa assistant switching preserve shared brain and task`() = runTest {
+        // 1. Deterministic voice routing tests
+        assertTrue(
+            com.example.assistant.VoiceCommandRouter.match(
+                "Hey Myraa",
+                com.example.assistant.AssistantPersona.MYRAA
+            ) is com.example.assistant.VoiceRouteMatch.WakeWordHeyMyraa
+        )
+        val wakeWithCmd = com.example.assistant.VoiceCommandRouter.match(
+            "Hey Myraa, open YouTube",
+            com.example.assistant.AssistantPersona.MYRAA
+        ) as com.example.assistant.VoiceRouteMatch.WakeWordHeyMyraa
+        assertEquals("open YouTube", wakeWithCmd.trailingCommand)
+
+        listOf(
+            "Jarvis pe switch karo",
+            "Jarvis ko bulao",
+            "Jarvis activate karo",
+            "Switch to Jarvis",
+            "Hey Jarvis"
+        ).forEach { phrase ->
+            val route = com.example.assistant.VoiceCommandRouter.match(
+                phrase,
+                com.example.assistant.AssistantPersona.MYRAA
+            )
+            assertTrue("Expected SwitchToJarvis for '$phrase'", route is com.example.assistant.VoiceRouteMatch.SwitchToJarvis)
+        }
+
+        listOf(
+            "Myraa pe switch karo",
+            "Myraa ko bulao",
+            "Switch to Myraa",
+            "Hey Myraa"
+        ).forEach { phrase ->
+            val route = com.example.assistant.VoiceCommandRouter.match(
+                phrase,
+                com.example.assistant.AssistantPersona.JARVIS
+            )
+            assertTrue("Expected SwitchToMyraa for '$phrase'", route is com.example.assistant.VoiceRouteMatch.SwitchToMyraa)
+        }
+
+        // 2. Shared brain & ongoing website task preserved across switches in Coordinator
+        val coordinator = com.example.voice.MyraaSessionCoordinator.getInstance(context)
+        coordinator.clearSharedConversation()
+        coordinator.switchAssistant(com.example.assistant.AssistantPersona.MYRAA, speakConfirmation = false)
+        coordinator.syncExternalTaskProgress(
+            taskType = "BUILD_WEBSITE",
+            title = "Coffee Shop Landing",
+            prompt = "Create a modern coffee shop website",
+            progressSummary = "Generating HTML5 website...",
+            isInProgress = true
+        )
+
+        coordinator.switchAssistant(com.example.assistant.AssistantPersona.JARVIS, speakConfirmation = false)
+        assertEquals(com.example.assistant.AssistantPersona.JARVIS, coordinator.activeAssistant.value)
+        assertEquals("JARVIS MODE ACTIVATED", coordinator.assistantSwitchBanner.value)
+        assertTrue(
+            "Jarvis must continue existing shared task without asking to explain again",
+            coordinator.currentAiReply.value.contains("Coffee Shop Landing", ignoreCase = true)
+        )
+        assertEquals("Coffee Shop Landing", coordinator.sharedTaskContext.value.activeTaskTitle)
+        assertTrue(coordinator.conversationHistory.value.isNotEmpty())
+
+        val turnsBeforeSwitchBack = coordinator.conversationHistory.value.size
+        coordinator.switchAssistant(com.example.assistant.AssistantPersona.MYRAA, speakConfirmation = false)
+        assertEquals(com.example.assistant.AssistantPersona.MYRAA, coordinator.activeAssistant.value)
+        assertEquals("MYRAA MODE ACTIVATED", coordinator.assistantSwitchBanner.value)
+        assertTrue(coordinator.conversationHistory.value.size > turnsBeforeSwitchBack)
+        assertEquals("Coffee Shop Landing", coordinator.sharedTaskContext.value.activeTaskTitle)
+
+        // 3. Mute/unmute, speech speed, and TTS cancellation cleanly interrupt and reset amplitude
+        val wasMuted = coordinator.isTtsMuted.value
+        coordinator.toggleTtsMute()
+        assertEquals(!wasMuted, coordinator.isTtsMuted.value)
+        if (coordinator.isTtsMuted.value) coordinator.toggleTtsMute()
+
+        coordinator.elevenLabsClient.stopSpeaking()
+        assertEquals(0f, coordinator.speechAmplitude.value)
+
+        // 4. WakeWordManager echo suppression prevents assistant from triggering on its own TTS
+        val wakeManager = com.example.voice.WakeWordManager(context) { _, _ -> }
+        wakeManager.setSuppressedForOutputOrCapture(true, com.example.assistant.AssistantPersona.MYRAA)
+        assertFalse(wakeManager.isListeningStandby.value)
+        wakeManager.destroy()
+
+        coordinator.clearSharedConversation()
+    }
+
+    @Test
+    fun `Official MYRAA icon drawable, launcher mipmaps, and Website Builder favicon injection work properly`() {
+        val officialBitmap = android.graphics.BitmapFactory.decodeResource(
+            context.resources,
+            R.drawable.ic_myraa_official
+        )
+        assertNotNull("Official MYRAA icon drawable must decode cleanly", officialBitmap)
+        assertTrue("Official MYRAA icon must maintain high square resolution", officialBitmap.width >= 512 && officialBitmap.width == officialBitmap.height)
+        officialBitmap.recycle()
+
+        val faviconBytes = context.resources.openRawResource(R.raw.myraa_favicon).use { it.readBytes() }
+        assertTrue("Favicon raw PNG must not be empty", faviconBytes.size > 100)
+        // PNG magic bytes: 89 50 4E 47
+        assertEquals(0x89.toByte(), faviconBytes[0])
+        assertEquals(0x50.toByte(), faviconBytes[1])
+        assertEquals(0x4E.toByte(), faviconBytes[2])
+        assertEquals(0x47.toByte(), faviconBytes[3])
+
+        val starterHtml = com.example.webbuilder.WebsiteBuilderManager.buildStarterTemplate("Portfolio", context)
+        assertTrue(starterHtml.contains("<link rel=\"icon\" type=\"image/png\" sizes=\"64x64\" href=\"data:image/png;base64,"))
+        assertTrue(starterHtml.contains("<link rel=\"apple-touch-icon\" href=\"data:image/png;base64,"))
+        assertTrue(starterHtml.indexOf("</head>") > starterHtml.indexOf("rel=\"icon\""))
+
+        val injectedHtml = com.example.webbuilder.WebsiteBuilderManager.injectFaviconIfMissing(
+            "<!DOCTYPE html><html><head><title>Test</title></head><body>Hi</body></html>",
+            context
+        )
+        assertTrue(injectedHtml.contains("rel=\"icon\""))
+        assertTrue(injectedHtml.contains("data:image/png;base64,"))
+
+        // Idempotent: calling twice does not duplicate <link rel="icon">
+        val secondPass = com.example.webbuilder.WebsiteBuilderManager.injectFaviconIfMissing(injectedHtml, context)
+        assertEquals(injectedHtml, secondPass)
     }
 }

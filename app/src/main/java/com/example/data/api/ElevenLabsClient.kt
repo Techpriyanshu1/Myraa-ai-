@@ -9,14 +9,10 @@ import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
-import android.util.Base64
 import android.util.Log
-import com.example.core.NetworkRetryHelper
+import com.example.assistant.TtsDiagnosticState
 import com.example.core.SharedHttpClient
 import com.example.data.pref.SecurePreferences
 import kotlinx.coroutines.CancellationException
@@ -26,6 +22,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -36,17 +35,17 @@ import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
-import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.withTimeoutOrNull
 
 sealed class VoiceTestResult {
     data class Success(val message: String, val audioBytes: Int) : VoiceTestResult()
@@ -54,14 +53,24 @@ sealed class VoiceTestResult {
 }
 
 /**
- * Pure AI Neural Voice Client (NO Android native TextToSpeech).
- * - Persistent disk + RAM cache so repeated phrases play in < 10ms with zero API calls.
- * - Per-model HTTP 429 cooldown protection & smart retry/fallback between Gemini & ElevenLabs.
- * - Direct AudioTrack PCM streaming (with MediaPlayer WAV fallback) + AudioFocus management.
+ * Official Google Gemini Streaming TTS Client (+ optional user-provided ElevenLabs BYOK).
+ *
+ * - Zero Android native TextToSpeech / zero fake fallback audio on error.
+ * - Uses official Google Gemini v1beta `:streamGenerateContent?alt=sse` with immediate chunked
+ *   L16 PCM / WAV decoding into a low-latency `AudioTrack(MODE_STREAM)`.
+ * - Emits live `speechAmplitude` (0..1f) synced with active audio output for avatar mouth/lip animation.
+ * - Exposes live `diagnosticState` (`TtsDiagnosticState`) for transparent connection, latency,
+ *   playback status, and HTTP 400/401/403/404/429 error diagnostics + retry support.
  */
 class ElevenLabsClient(private val context: Context) {
 
-    private val client = SharedHttpClient.instance
+    private val client = SharedHttpClient.instance.newBuilder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(35, TimeUnit.SECONDS)
+        .build()
+
     private val securePrefs by lazy { SecurePreferences(context.applicationContext) }
     private val audioManager by lazy {
         context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -77,46 +86,54 @@ class ElevenLabsClient(private val context: Context) {
     @Volatile
     private var activeNetworkCall: Call? = null
     private val ttsSynthesisMutex = Mutex()
-    private val localTtsInitLock = Any()
-    @Volatile
-    private var localBackupTts: TextToSpeech? = null
-    @Volatile
-    private var localBackupTtsReady: Boolean = false
     private var activeAudioTrack: AudioTrack? = null
     private var activeSpeechJob: Job? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    @Volatile
-    private var speechGenerationId: Long = 0L
+    private val speechGenerationId = AtomicLong(0L)
+
+    private val _speechAmplitude = MutableStateFlow(0f)
+    val speechAmplitude: StateFlow<Float> = _speechAmplitude.asStateFlow()
+
+    private val _diagnosticState = MutableStateFlow(TtsDiagnosticState())
+    val diagnosticState: StateFlow<TtsDiagnosticState> = _diagnosticState.asStateFlow()
 
     private data class CachedPcmAudio(val pcmBytes: ByteArray, val sampleRate: Int)
+
+    private sealed class StreamResult {
+        data class Success(
+            val totalPcmBytes: ByteArray,
+            val sampleRate: Int,
+            val chunksStreamed: Int,
+            val modelUsed: String,
+            val generationTimeMs: Long
+        ) : StreamResult()
+
+        data class Failure(
+            val httpCode: Int?,
+            val reason: String,
+            val isPermanent: Boolean
+        ) : StreamResult()
+    }
 
     companion object {
         const val DEFAULT_MAHI_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"
         const val MODEL_ELEVEN_MULTILINGUAL_V2 = "eleven_multilingual_v2"
         const val MODEL_ELEVEN_FLASH_V2_5 = "eleven_flash_v2_5"
 
-        private const val GEMINI_VOICE_MAHI = "Aoede"
         private const val MAX_DISK_CACHE_FILES = 150
         private const val MAX_CACHE_PHRASE_CHARS = 280
-        private const val RATE_LIMIT_COOLDOWN_MS = 12_000L
-        private const val ZERO_QUOTA_COOLDOWN_MS = 300_000L
-        private val DEFAULT_GEMINI_TTS_MODELS = listOf(
-            "gemini-2.5-flash-preview-tts",
-            "gemini-2.5-pro-preview-tts"
-        )
-        private val discoveredTtsModelsCache = ConcurrentHashMap<String, List<String>>()
-        private val verifiedTtsModelByKey = ConcurrentHashMap<String, String>()
+        private const val STREAM_AMPLITUDE_SLICE_BYTES = 1920 // ~40ms at 24kHz 16-bit mono
+
         private val phrasePcmCache = ConcurrentHashMap<String, CachedPcmAudio>()
-        private val modelCooldownUntilMs = ConcurrentHashMap<String, Long>()
-        private val zeroQuotaModels = ConcurrentHashMap.newKeySet<String>()
+
         @Volatile
         private var elevenLabsCooldownUntilMs = 0L
 
         /**
-         * Strips markdown markers, links, and unpronounceable symbols so Gemini TTS never
-         * drops candidates and identical replies maximize local PCM cache hits.
+         * Strips markdown markers, links, and unpronounceable symbols so Gemini TTS
+         * produces natural Hindi/Hinglish/English speech and maximizes cache hits.
          */
         fun sanitizeTextForSpeech(raw: String): String {
             return raw
@@ -127,8 +144,8 @@ class ElevenLabsClient(private val context: Context) {
         }
 
         /**
-         * Returns true ONLY for hard credential/config failures that require user action in Settings.
-         * Transient 409 conflict, 429 rate-limit, 5xx, and busy states auto-recover without red UI banners.
+         * Returns true for credential/config/404 errors that require user inspection or settings action,
+         * while distinguishing transient 409/429/5xx states.
          */
         fun isHardVoiceConfigError(error: String?): Boolean {
             if (error.isNullOrBlank()) return false
@@ -141,6 +158,7 @@ class ElevenLabsClient(private val context: Context) {
             }
             return lower.contains("401") ||
                 lower.contains("403") ||
+                lower.contains("404") ||
                 lower.contains("unauthorized") ||
                 lower.contains("missing") ||
                 lower.contains("api key")
@@ -148,8 +166,8 @@ class ElevenLabsClient(private val context: Context) {
     }
 
     /**
-     * Plays a crisp dual-tone synthesized warning beep via AudioTrack when an unknown/different
-     * voice is detected instead of Boss/Jaan (zero Android TTS).
+     * Plays a crisp dual-tone synthesized warning cue via AudioTrack when an unknown/different
+     * voice is detected instead of Boss/Jaan.
      */
     suspend fun playSecurityAlertCue() = withContext(Dispatchers.IO) {
         var track: AudioTrack? = null
@@ -202,8 +220,8 @@ class ElevenLabsClient(private val context: Context) {
     }
 
     /**
-     * Plays a crisp 45ms synthesized sine confirmation cue directly through AudioTrack
-     * for rapid gesture feedback (scroll/tap) without hitting any cloud API or rate limit.
+     * Plays a crisp 45ms synthesized acoustic ack cue for rapid UI gestures (scroll/tap/volume)
+     * to avoid unnecessary cloud TTS requests on mechanical gestures.
      */
     suspend fun playQuickAckCue() = withContext(Dispatchers.IO) {
         var track: AudioTrack? = null
@@ -257,19 +275,96 @@ class ElevenLabsClient(private val context: Context) {
     }
 
     /**
-     * Silently pre-caches common short phrases only if not already cached on disk.
+     * Optionally warms a short phrase on disk cache if not yet cached.
      */
-    fun prewarmPhrase(phrase: String, geminiApiKey: String) {
+    fun prewarmPhrase(
+        phrase: String,
+        geminiApiKey: String,
+        voiceName: String = "Aoede",
+        modelId: String = GeminiTtsParser.MODEL_FAST_LITE
+    ) {
         val clean = phrase.trim()
         val key = geminiApiKey.trim()
         if (clean.isBlank() || key.isBlank()) return
-        if (loadCachedGeminiPcm(clean) != null) return
+        if (loadCachedGeminiPcm(clean, modelId, voiceName) != null) return
 
         clientScope.launch {
-            val res = synthesizeWithGeminiTts(clean, key, allowRateLimitRetry = false)
-            if (res is GeminiTtsOutcome.Success && res.isRawPcm) {
-                saveCachedGeminiPcm(clean, res.audioBytes, res.sampleRate)
+            val result = streamGeminiTtsForChunk(
+                chunkText = clean,
+                geminiApiKey = key,
+                modelId = modelId,
+                voiceName = voiceName,
+                speechSpeed = 1.0f,
+                genId = speechGenerationId.get(),
+                playAudioLive = false,
+                onPlaybackStart = {}
+            )
+            if (result is StreamResult.Success && result.totalPcmBytes.size > 64) {
+                saveCachedGeminiPcm(clean, modelId, voiceName, result.totalPcmBytes, result.sampleRate)
             }
+        }
+    }
+
+    suspend fun testGeminiTtsDiagnostic(
+        apiKey: String,
+        modelId: String = securePrefs.getSelectedTtsModel(),
+        voiceName: String = securePrefs.getVoiceNameForPersona(securePrefs.getActiveAssistant()),
+        sampleText: String = "Namaste! Gemini streaming TTS verified for Myraa and Jarvis."
+    ): VoiceTestResult = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        val cleanModel = modelId.trim().ifBlank { GeminiTtsParser.MODEL_FAST_LITE }
+        val cleanVoice = voiceName.trim().ifBlank { "Aoede" }
+
+        val validationError = GeminiTtsParser.validateTtsRequest(cleanKey, cleanModel, sampleText)
+        if (validationError != null) {
+            _diagnosticState.value = TtsDiagnosticState(
+                selectedModel = cleanModel,
+                selectedVoice = cleanVoice,
+                connectionStatus = "Configuration Missing",
+                requestStatus = "Validation Failed",
+                playbackStatus = "Idle",
+                errorDetails = validationError,
+                lastSpokenText = sampleText,
+                canRetry = false
+            )
+            return@withContext VoiceTestResult.Failure(validationError, isConfigError = true)
+        }
+
+        stopSpeaking()
+        val myGenId = speechGenerationId.incrementAndGet()
+        requestSpeechAudioFocus()
+        return@withContext try {
+            val res = streamGeminiTtsForChunk(
+                chunkText = sampleText,
+                geminiApiKey = cleanKey,
+                modelId = cleanModel,
+                voiceName = cleanVoice,
+                speechSpeed = securePrefs.getSpeechSpeed(),
+                genId = myGenId,
+                playAudioLive = true,
+                onPlaybackStart = {}
+            )
+            when (res) {
+                is StreamResult.Success -> {
+                    _diagnosticState.value = _diagnosticState.value.copy(
+                        connectionStatus = "Connected",
+                        requestStatus = "Success (HTTP 200)",
+                        playbackStatus = "Completed",
+                        errorDetails = null,
+                        canRetry = false
+                    )
+                    VoiceTestResult.Success(
+                        message = "Gemini TTS verified ($cleanModel • $cleanVoice • ${res.generationTimeMs}ms • ${res.chunksStreamed} chunks)",
+                        audioBytes = res.totalPcmBytes.size
+                    )
+                }
+                is StreamResult.Failure -> {
+                    VoiceTestResult.Failure(res.reason, isConfigError = res.isPermanent)
+                }
+            }
+        } finally {
+            _speechAmplitude.value = 0f
+            abandonSpeechAudioFocus()
         }
     }
 
@@ -295,10 +390,15 @@ class ElevenLabsClient(private val context: Context) {
         }
 
         if (cleanKey.isBlank() && geminiKey.isBlank()) {
-            return@withContext VoiceTestResult.Failure(
-                "Gemini API key missing. Settings me apni Gemini API key enter karein.",
-                true
+            val msg = "Gemini API key missing. Add your Gemini API key in Settings."
+            _diagnosticState.value = _diagnosticState.value.copy(
+                connectionStatus = "Missing API Key",
+                requestStatus = "Blocked",
+                playbackStatus = "Idle",
+                errorDetails = msg,
+                canRetry = false
             )
+            return@withContext VoiceTestResult.Failure(msg, true)
         }
 
         val preferredEngine = try {
@@ -312,34 +412,15 @@ class ElevenLabsClient(private val context: Context) {
             cleanKey.isBlank()
 
         if (useGeminiFirst) {
-            val geminiRes = synthesizeWithGeminiTts(
-                text = "Namaste! Main Myraa hoon, Gemini voice ready hai.",
-                geminiApiKey = geminiKey,
-                allowRateLimitRetry = true
+            val activePersona = try { securePrefs.getActiveAssistant() } catch (_: Exception) { com.example.assistant.AssistantPersona.MYRAA }
+            val ttsModel = try { securePrefs.getSelectedTtsModel() } catch (_: Exception) { GeminiTtsParser.MODEL_FAST_LITE }
+            val ttsVoice = try { securePrefs.getVoiceNameForPersona(activePersona) } catch (_: Exception) { "Aoede" }
+            return@withContext testGeminiTtsDiagnostic(
+                apiKey = geminiKey,
+                modelId = ttsModel,
+                voiceName = ttsVoice,
+                sampleText = "Namaste! Main Myraa hoon, Gemini streaming TTS ready hai."
             )
-            return@withContext when (geminiRes) {
-                is GeminiTtsOutcome.Success -> {
-                    requestSpeechAudioFocus()
-                    try {
-                        if (geminiRes.isRawPcm) {
-                            playPcmDirectSuspend(geminiRes.audioBytes, geminiRes.sampleRate, ++speechGenerationId, 1.0f, {}, {})
-                        } else {
-                            val cacheFile = File(context.cacheDir, "test_gemini_voice_${System.currentTimeMillis()}.${geminiRes.fileExtension}")
-                            cacheFile.writeBytes(geminiRes.audioBytes)
-                            playAudioFileSuspend(cacheFile, ++speechGenerationId, 1.0f, {}, {})
-                        }
-                    } finally {
-                        abandonSpeechAudioFocus()
-                    }
-                    VoiceTestResult.Success(
-                        message = "Gemini Neural Voice (Mahi • ${geminiRes.modelUsed}) verified!",
-                        audioBytes = geminiRes.audioBytes.size
-                    )
-                }
-                is GeminiTtsOutcome.Failure -> {
-                    VoiceTestResult.Failure(geminiRes.reason, isConfigError = false)
-                }
-            }
         }
 
         try {
@@ -370,12 +451,12 @@ class ElevenLabsClient(private val context: Context) {
                         try {
                             val cacheFile = File(context.cacheDir, "test_voice_${System.currentTimeMillis()}.mp3")
                             cacheFile.writeBytes(bytes)
-                            playAudioFileSuspend(cacheFile, ++speechGenerationId, 1.0f, {}, {})
+                            playAudioFileSuspend(cacheFile, speechGenerationId.incrementAndGet(), 1.0f, {}, {})
                         } finally {
                             abandonSpeechAudioFocus()
                         }
                         return@withContext VoiceTestResult.Success(
-                            message = "Voice connection verified with Mahi ($cleanVoiceId)!",
+                            message = "ElevenLabs voice verified ($cleanVoiceId)!",
                             audioBytes = bytes.size
                         )
                     } else {
@@ -385,12 +466,12 @@ class ElevenLabsClient(private val context: Context) {
                     val code = response.code
                     val err = response.body?.string() ?: ""
                     val msg = when (code) {
-                        401 -> "ElevenLabs API key is unauthorized or invalid."
-                        404 -> "Voice ID '$cleanVoiceId' not found on ElevenLabs."
+                        401, 403 -> "ElevenLabs API key is unauthorized (HTTP $code)."
+                        404 -> "Voice ID '$cleanVoiceId' not found on ElevenLabs (HTTP 404)."
                         429 -> "ElevenLabs quota or rate limit exceeded (HTTP 429)."
-                        else -> "ElevenLabs returned HTTP $code: $err"
+                        else -> "ElevenLabs returned HTTP $code: ${err.take(120)}"
                     }
-                    return@withContext VoiceTestResult.Failure(msg, isConfigError = code == 401 || code == 404)
+                    return@withContext VoiceTestResult.Failure(msg, isConfigError = code == 401 || code == 403 || code == 404)
                 }
             }
         } catch (e: Exception) {
@@ -407,7 +488,9 @@ class ElevenLabsClient(private val context: Context) {
         speechSpeed: Float = 1.0f,
         onPlaybackStarted: () -> Unit = {},
         onPlaybackCompleted: () -> Unit = {},
-        onError: ((String) -> Unit)? = null
+        onError: ((String) -> Unit)? = null,
+        voiceNameOverride: String? = null,
+        ttsModelOverride: String? = null
     ) = withContext(Dispatchers.IO) {
         val cleanText = sanitizeTextForSpeech(text).ifBlank { text.trim() }
         if (cleanText.isBlank()) {
@@ -416,7 +499,20 @@ class ElevenLabsClient(private val context: Context) {
         }
 
         stopSpeaking()
-        val myGenId = ++speechGenerationId
+        val myGenId = speechGenerationId.incrementAndGet()
+
+        val selectedTtsModel = (ttsModelOverride ?: try {
+            securePrefs.getSelectedTtsModel()
+        } catch (_: Exception) {
+            GeminiTtsParser.MODEL_FAST_LITE
+        }).ifBlank { GeminiTtsParser.MODEL_FAST_LITE }
+
+        val resolvedVoiceName = (voiceNameOverride ?: try {
+            securePrefs.getVoiceNameForPersona(securePrefs.getActiveAssistant())
+        } catch (_: Exception) {
+            "Aoede"
+        }).ifBlank { "Aoede" }
+
         val cleanElevenKey = apiKey.trim()
         val targetVoiceId = if (voiceId.isNotBlank()) voiceId.trim() else DEFAULT_MAHI_VOICE_ID
         val geminiKey = try {
@@ -424,39 +520,22 @@ class ElevenLabsClient(private val context: Context) {
         } catch (_: Exception) {
             ""
         }
-        val unlimitedBackupEnabled = try {
-            securePrefs.isNativeTtsFallbackEnabled()
-        } catch (_: Exception) {
-            true
-        }
 
         if (cleanElevenKey.isBlank() && geminiKey.isBlank()) {
-            if (unlimitedBackupEnabled) {
-                requestSpeechAudioFocus()
-                try {
-                    val spokeBackup = speakWithUnlimitedLocalVoice(
-                        text = cleanText,
-                        genId = myGenId,
-                        speechSpeed = speechSpeed,
-                        onStart = {
-                            mainHandler.post {
-                                if (myGenId == speechGenerationId) onPlaybackStarted()
-                            }
-                        }
-                    )
-                    if (spokeBackup) {
-                        return@withContext
-                    }
-                } finally {
-                    abandonSpeechAudioFocus()
-                    withContext(Dispatchers.Main) {
-                        if (myGenId == speechGenerationId) onPlaybackCompleted()
-                    }
-                }
-            }
+            val missingMsg = "Gemini API key is missing. Add your API key in Settings to use Gemini Neural TTS."
+            _diagnosticState.value = TtsDiagnosticState(
+                selectedModel = selectedTtsModel,
+                selectedVoice = resolvedVoiceName,
+                connectionStatus = "Missing API Key",
+                requestStatus = "Blocked",
+                playbackStatus = "Idle",
+                errorDetails = missingMsg,
+                lastSpokenText = cleanText,
+                canRetry = false
+            )
             withContext(Dispatchers.Main) {
                 if (onError != null) {
-                    onError.invoke("AI Voice ke liye Settings me Gemini API key add karein.")
+                    onError.invoke(missingMsg)
                 } else {
                     onPlaybackCompleted()
                 }
@@ -464,11 +543,11 @@ class ElevenLabsClient(private val context: Context) {
             return@withContext
         }
 
-        val startNotified = java.util.concurrent.atomic.AtomicBoolean(false)
+        val startNotified = AtomicBoolean(false)
         fun notifyStartOnce() {
             if (startNotified.compareAndSet(false, true)) {
                 mainHandler.post {
-                    if (myGenId == speechGenerationId) onPlaybackStarted()
+                    if (myGenId == speechGenerationId.get()) onPlaybackStarted()
                 }
             }
         }
@@ -476,7 +555,7 @@ class ElevenLabsClient(private val context: Context) {
         val preferredEngine = try {
             securePrefs.getEffectiveVoiceProvider()
         } catch (_: Exception) {
-            if (cleanElevenKey.isNotBlank()) SecurePreferences.VOICE_PROVIDER_ELEVENLABS
+            if (cleanElevenKey.isNotBlank() && geminiKey.isBlank()) SecurePreferences.VOICE_PROVIDER_ELEVENLABS
             else SecurePreferences.VOICE_PROVIDER_GEMINI
         }
 
@@ -505,8 +584,17 @@ class ElevenLabsClient(private val context: Context) {
             var spokeSuccessfully = false
 
             for (engine in tryOrder) {
-                if (myGenId != speechGenerationId) break
+                if (myGenId != speechGenerationId.get()) break
                 val err = when (engine) {
+                    SecurePreferences.VOICE_PROVIDER_GEMINI -> speakWithGeminiStreamingTts(
+                        cleanText = cleanText,
+                        geminiKey = geminiKey,
+                        modelId = selectedTtsModel,
+                        voiceName = resolvedVoiceName,
+                        genId = myGenId,
+                        speechSpeed = speechSpeed,
+                        onStarted = { notifyStartOnce() }
+                    )
                     SecurePreferences.VOICE_PROVIDER_ELEVENLABS -> speakWithElevenLabs(
                         cleanText = cleanText,
                         cleanKey = cleanElevenKey,
@@ -514,14 +602,6 @@ class ElevenLabsClient(private val context: Context) {
                         modelId = modelId,
                         genId = myGenId,
                         speechSpeed = speechSpeed,
-                        onStarted = { notifyStartOnce() }
-                    )
-                    SecurePreferences.VOICE_PROVIDER_GEMINI -> speakWithGeminiTts(
-                        cleanText = cleanText,
-                        geminiKey = geminiKey,
-                        genId = myGenId,
-                        speechSpeed = speechSpeed,
-                        allowRateLimitRetry = cleanElevenKey.isBlank() && !unlimitedBackupEnabled,
                         onStarted = { notifyStartOnce() }
                     )
                     else -> "Unsupported voice engine"
@@ -532,27 +612,12 @@ class ElevenLabsClient(private val context: Context) {
                     break
                 } else {
                     lastFailure = err
-                    Log.w("ElevenLabsClient", "Voice engine $engine failed, checking fallback: $err")
+                    Log.w("ElevenLabsClient", "Voice engine $engine failed: $err")
                 }
             }
 
-            // Tier-2 Zero-Limit Permanent Failover: Whenever cloud TTS hits 429/409/limit/network,
-            // speak immediately with tuned Google Indian Voice so user gets EVERY answer spoken aloud!
-            if (!spokeSuccessfully && myGenId == speechGenerationId && unlimitedBackupEnabled) {
-                val backupSpoke = speakWithUnlimitedLocalVoice(
-                    text = cleanText,
-                    genId = myGenId,
-                    speechSpeed = speechSpeed,
-                    onStart = { notifyStartOnce() }
-                )
-                if (backupSpoke) {
-                    spokeSuccessfully = true
-                }
-            }
-
-            if (!spokeSuccessfully && myGenId == speechGenerationId && lastFailure != null) {
-                // Fallback acoustic cue when all voice outputs are unavailable
-                try { playQuickAckCue() } catch (_: Exception) {}
+            // NEVER return fake audio or robotic local TTS when cloud TTS fails.
+            if (!spokeSuccessfully && myGenId == speechGenerationId.get() && lastFailure != null) {
                 didInvokeError = true
                 withContext(Dispatchers.Main) {
                     onError?.invoke(lastFailure)
@@ -562,18 +627,27 @@ class ElevenLabsClient(private val context: Context) {
             throw ce
         } catch (e: Exception) {
             Log.w("ElevenLabsClient", "Voice playback pipeline failed", e)
-            if (myGenId == speechGenerationId) {
+            if (myGenId == speechGenerationId.get()) {
                 didInvokeError = true
-                val errMsg = "AI voice error: ${e.localizedMessage ?: "Playback failed"}"
+                val errMsg = "Gemini TTS error: ${e.localizedMessage ?: "Playback failed"}"
+                _diagnosticState.value = _diagnosticState.value.copy(
+                    connectionStatus = "Error",
+                    requestStatus = "Exception",
+                    playbackStatus = "Failed",
+                    errorDetails = errMsg,
+                    lastSpokenText = cleanText,
+                    canRetry = true
+                )
                 withContext(Dispatchers.Main) {
                     onError?.invoke(errMsg)
                 }
             }
         } finally {
+            _speechAmplitude.value = 0f
             abandonSpeechAudioFocus()
             if (!didInvokeError) {
                 withContext(Dispatchers.Main) {
-                    if (myGenId == speechGenerationId) {
+                    if (myGenId == speechGenerationId.get()) {
                         onPlaybackCompleted()
                     }
                 }
@@ -581,14 +655,536 @@ class ElevenLabsClient(private val context: Context) {
         }
     }
 
-    private fun isAllGeminiTtsCoolingDown(now: Long): Boolean {
-        return DEFAULT_GEMINI_TTS_MODELS.all { model ->
-            (modelCooldownUntilMs[model] ?: 0L) > now
+    /**
+     * Sentence-level Gemini Streaming TTS pipeline using official `streamGenerateContent?alt=sse`.
+     * Starts playing PCM audio immediately as chunks arrive without waiting for the entire response.
+     */
+    private suspend fun speakWithGeminiStreamingTts(
+        cleanText: String,
+        geminiKey: String,
+        modelId: String,
+        voiceName: String,
+        genId: Long,
+        speechSpeed: Float,
+        onStarted: () -> Unit
+    ): String? {
+        val validationErr = GeminiTtsParser.validateTtsRequest(geminiKey, modelId, cleanText)
+        if (validationErr != null) {
+            _diagnosticState.value = TtsDiagnosticState(
+                selectedModel = modelId,
+                selectedVoice = voiceName,
+                connectionStatus = "Invalid Configuration",
+                requestStatus = "Validation Error",
+                playbackStatus = "Idle",
+                errorDetails = validationErr,
+                lastSpokenText = cleanText,
+                canRetry = false
+            )
+            return validationErr
+        }
+
+        val chunks = splitIntoFastSpeechChunks(cleanText, maxChunkChars = 160)
+        var playedAnyChunk = false
+        var lastErrorReason: String? = null
+
+        for (i in chunks.indices) {
+            if (genId != speechGenerationId.get()) break
+            val sentence = chunks[i]
+
+            // Fast memory/disk PCM cache hit for repeated phrases & common prompts
+            val cached = loadCachedGeminiPcm(sentence, modelId, voiceName)
+            if (cached != null) {
+                _diagnosticState.value = TtsDiagnosticState(
+                    selectedModel = modelId,
+                    selectedVoice = voiceName,
+                    connectionStatus = "Connected (Cached)",
+                    requestStatus = "Cache Hit (0ms)",
+                    generationTimeMs = 0L,
+                    playbackStatus = "Playing",
+                    errorDetails = null,
+                    lastSpokenText = cleanText,
+                    httpStatusCode = 200,
+                    chunksStreamed = 1,
+                    canRetry = false
+                )
+                playedAnyChunk = true
+                playPcmWithAmplitudeSuspend(
+                    pcmData = cached.pcmBytes,
+                    sampleRate = cached.sampleRate,
+                    genId = genId,
+                    speechSpeed = speechSpeed,
+                    onStart = onStarted
+                )
+                continue
+            }
+
+            when (
+                val outcome = streamGeminiTtsForChunk(
+                    chunkText = sentence,
+                    geminiApiKey = geminiKey,
+                    modelId = modelId,
+                    voiceName = voiceName,
+                    speechSpeed = speechSpeed,
+                    genId = genId,
+                    playAudioLive = true,
+                    onPlaybackStart = onStarted
+                )
+            ) {
+                is StreamResult.Success -> {
+                    playedAnyChunk = true
+                    if (sentence.length <= MAX_CACHE_PHRASE_CHARS && outcome.totalPcmBytes.size > 64) {
+                        saveCachedGeminiPcm(sentence, modelId, voiceName, outcome.totalPcmBytes, outcome.sampleRate)
+                    }
+                }
+                is StreamResult.Failure -> {
+                    lastErrorReason = outcome.reason
+                    if (outcome.isPermanent) {
+                        // Never retry permanent 400 / 401 / 403 / 404 failures endlessly
+                        break
+                    }
+                    break
+                }
+            }
+        }
+
+        return if (genId != speechGenerationId.get()) {
+            _diagnosticState.value = _diagnosticState.value.copy(
+                playbackStatus = "Interrupted",
+                requestStatus = "Cancelled"
+            )
+            null
+        } else if (playedAnyChunk) {
+            _diagnosticState.value = _diagnosticState.value.copy(
+                playbackStatus = "Completed",
+                errorDetails = null,
+                canRetry = false
+            )
+            null
+        } else {
+            lastErrorReason ?: "Gemini TTS failed to produce audio."
         }
     }
 
     /**
-     * Synthesizes & plays speech with ElevenLabs (with persistent disk cache). Returns null on success, or error message.
+     * Streams one text segment from `v1beta/models/{modelId}:streamGenerateContent?alt=sse`,
+     * decodes each PCM/WAV chunk as it arrives, writes it immediately to an `AudioTrack`,
+     * and computes real-time speech amplitude for avatar lip synchronization.
+     */
+    private suspend fun streamGeminiTtsForChunk(
+        chunkText: String,
+        geminiApiKey: String,
+        modelId: String,
+        voiceName: String,
+        speechSpeed: Float,
+        genId: Long,
+        playAudioLive: Boolean,
+        onPlaybackStart: () -> Unit
+    ): StreamResult = ttsSynthesisMutex.withLock {
+        val cleanKey = geminiApiKey.trim()
+        val cleanModel = modelId.trim().removePrefix("models/")
+        val safeSpeed = speechSpeed.coerceIn(0.65f, 1.8f)
+
+        val requestStartedMs = System.currentTimeMillis()
+        _diagnosticState.value = TtsDiagnosticState(
+            selectedModel = cleanModel,
+            selectedVoice = voiceName,
+            connectionStatus = "Connecting...",
+            requestStatus = "Requesting SSE Stream",
+            generationTimeMs = 0L,
+            playbackStatus = if (playAudioLive) "Buffering" else "Prewarming",
+            errorDetails = null,
+            lastSpokenText = chunkText,
+            canRetry = false
+        )
+
+        val payload = GeminiTtsParser.buildOfficialTtsRequestJson(chunkText, voiceName)
+        val url = GeminiTtsParser.buildStreamEndpointUrl(cleanModel)
+
+        val maxAttempts = 3 // Initial + up to 2 exponential-backoff retries ONLY for 429 / 5xx / transient IO
+        var backoffMs = 650L
+        var lastCode: Int? = null
+        var lastErrorMsg = "Unknown TTS error"
+        var lastIsPermanent = false
+
+        for (attempt in 1..maxAttempts) {
+            if (genId != speechGenerationId.get()) {
+                return@withLock StreamResult.Failure(null, "Speech interrupted by user.", isPermanent = false)
+            }
+
+            val req = Request.Builder()
+                .url(url)
+                .addHeader("x-goog-api-key", cleanKey)
+                .addHeader("Content-Type", "application/json")
+                .addHeader("Accept", "text/event-stream, application/json")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            val call = client.newCall(req)
+            activeNetworkCall = call
+
+            var streamTrack: AudioTrack? = null
+            var trackSampleRate = 24000
+            var chunkCounter = 0
+            var totalBytesWritten = 0L
+            var playbackStartMs = 0L
+            var firstChunkTimeMs = 0L
+            var notifiedStart = false
+            val aggregatedPcm = ByteArrayOutputStream()
+
+            fun ensureStreamTrack(rate: Int): AudioTrack? {
+                if (!playAudioLive) return null
+                streamTrack?.let { existing ->
+                    if (trackSampleRate == rate) return existing
+                    try {
+                        existing.stop()
+                        existing.release()
+                    } catch (_: Exception) {}
+                    if (activeAudioTrack == existing) activeAudioTrack = null
+                    streamTrack = null
+                }
+
+                val minBuf = AudioTrack.getMinBufferSize(
+                    rate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                if (minBuf <= 0) return null
+                val streamBufSize = maxOf(minBuf * 2, 16384)
+                val built = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(rate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(streamBufSize)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+
+                if (built.state != AudioTrack.STATE_INITIALIZED) {
+                    try { built.release() } catch (_: Exception) {}
+                    return null
+                }
+
+                trackSampleRate = rate
+                activeAudioTrack = built
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && safeSpeed != 1.0f) {
+                    try {
+                        built.playbackParams = PlaybackParams().setSpeed(safeSpeed)
+                    } catch (_: Exception) {}
+                }
+                built.setVolume(1.0f)
+                built.play()
+                playbackStartMs = System.currentTimeMillis()
+                streamTrack = built
+                return built
+            }
+
+            fun pushDecodedChunk(decoded: DecodedAudioChunk) {
+                if (genId != speechGenerationId.get() || decoded.pcmBytes.isEmpty()) return
+                chunkCounter++
+                if (firstChunkTimeMs == 0L) {
+                    firstChunkTimeMs = System.currentTimeMillis() - requestStartedMs
+                }
+                aggregatedPcm.write(decoded.pcmBytes)
+
+                if (playAudioLive) {
+                    val track = ensureStreamTrack(decoded.sampleRate)
+                    if (track != null) {
+                        if (!notifiedStart) {
+                            notifiedStart = true
+                            onPlaybackStart()
+                        }
+                        _diagnosticState.value = _diagnosticState.value.copy(
+                            connectionStatus = "Connected (Streaming)",
+                            requestStatus = "Streaming (HTTP 200)",
+                            generationTimeMs = firstChunkTimeMs,
+                            playbackStatus = "Playing",
+                            chunksStreamed = chunkCounter,
+                            httpStatusCode = 200
+                        )
+                        var offset = 0
+                        val pcm = decoded.pcmBytes
+                        while (offset < pcm.size && genId == speechGenerationId.get()) {
+                            val sliceLen = minOf(STREAM_AMPLITUDE_SLICE_BYTES, pcm.size - offset)
+                            val amp = GeminiTtsParser.computeNormalizedAmplitude(pcm, offset, sliceLen)
+                            _speechAmplitude.value = amp
+                            val written = track.write(pcm, offset, sliceLen)
+                            if (written <= 0) break
+                            offset += written
+                            totalBytesWritten += written
+                        }
+                    }
+                }
+            }
+
+            try {
+                val (httpCode, errBody) = call.execute().use { resp ->
+                    val code = resp.code
+                    if (code in 200..299 && resp.body != null) {
+                        val source = resp.body!!.source()
+                        val nonSseAccumulator = StringBuilder()
+                        var sawSseEvent = false
+                        val eventDataBuffer = StringBuilder()
+
+                        while (!source.exhausted() && genId == speechGenerationId.get()) {
+                            val line = source.readUtf8Line() ?: break
+                            val trimmedLine = line.trimEnd()
+                            if (trimmedLine.startsWith("data:")) {
+                                sawSseEvent = true
+                                val dataPart = trimmedLine.removePrefix("data:").trim()
+                                if (dataPart == "[DONE]") break
+                                if (dataPart.isNotEmpty()) {
+                                    eventDataBuffer.append(dataPart)
+                                    val candidateJson = eventDataBuffer.toString()
+                                    val isCompleteJson = try {
+                                        if (candidateJson.startsWith("[")) {
+                                            org.json.JSONArray(candidateJson)
+                                        } else {
+                                            org.json.JSONObject(candidateJson)
+                                        }
+                                        true
+                                    } catch (_: Exception) {
+                                        false
+                                    }
+                                    if (isCompleteJson) {
+                                        GeminiTtsParser.extractAudioChunksFromJson(candidateJson)
+                                            .forEach { pushDecodedChunk(it) }
+                                        eventDataBuffer.clear()
+                                    }
+                                }
+                            } else if (sawSseEvent && trimmedLine.isBlank()) {
+                                if (eventDataBuffer.isNotEmpty()) {
+                                    GeminiTtsParser.extractAudioChunksFromJson(eventDataBuffer.toString())
+                                        .forEach { pushDecodedChunk(it) }
+                                    eventDataBuffer.clear()
+                                }
+                            } else if (!sawSseEvent && trimmedLine.isNotEmpty()) {
+                                nonSseAccumulator.append(trimmedLine).append('\n')
+                            }
+                        }
+
+                        if (eventDataBuffer.isNotEmpty() && genId == speechGenerationId.get()) {
+                            GeminiTtsParser.extractAudioChunksFromJson(eventDataBuffer.toString())
+                                .forEach { pushDecodedChunk(it) }
+                        }
+                        if (!sawSseEvent && nonSseAccumulator.isNotEmpty() && genId == speechGenerationId.get()) {
+                            GeminiTtsParser.extractAudioChunksFromJson(nonSseAccumulator.toString())
+                                .forEach { pushDecodedChunk(it) }
+                        }
+                        code to ""
+                    } else {
+                        code to (resp.body?.string() ?: "")
+                    }
+                }
+
+                if (httpCode in 200..299) {
+                    if (chunkCounter > 0 && aggregatedPcm.size() > 0) {
+                        // Drain remaining AudioTrack playback duration cleanly with interruptibility
+                        if (playAudioLive && streamTrack != null && genId == speechGenerationId.get()) {
+                            val totalAudioMs = ((totalBytesWritten * 1000L) / (trackSampleRate * 2L) / safeSpeed).toLong()
+                            val elapsed = System.currentTimeMillis() - playbackStartMs
+                            val remaining = (totalAudioMs - elapsed).coerceAtLeast(0L)
+                            var waited = 0L
+                            while (waited < remaining + 120L && genId == speechGenerationId.get()) {
+                                val step = minOf(45L, (remaining + 120L) - waited)
+                                delay(step)
+                                waited += step
+                            }
+                        }
+                        val genMs = if (firstChunkTimeMs > 0L) firstChunkTimeMs else (System.currentTimeMillis() - requestStartedMs)
+                        return@withLock StreamResult.Success(
+                            totalPcmBytes = aggregatedPcm.toByteArray(),
+                            sampleRate = trackSampleRate,
+                            chunksStreamed = chunkCounter,
+                            modelUsed = cleanModel,
+                            generationTimeMs = genMs
+                        )
+                    } else {
+                        lastCode = httpCode
+                        lastErrorMsg = "Gemini TTS ($cleanModel) returned HTTP 200 with no audio data."
+                        lastIsPermanent = true
+                        break
+                    }
+                } else {
+                    val info = GeminiTtsParser.classifyHttpError(httpCode, cleanModel, errBody)
+                    lastCode = httpCode
+                    lastErrorMsg = info.userMessage
+                    lastIsPermanent = info.isPermanentConfigOrNotFound
+
+                    _diagnosticState.value = TtsDiagnosticState(
+                        selectedModel = cleanModel,
+                        selectedVoice = voiceName,
+                        connectionStatus = "Error (HTTP $httpCode)",
+                        requestStatus = "Failed (HTTP $httpCode)",
+                        generationTimeMs = System.currentTimeMillis() - requestStartedMs,
+                        playbackStatus = "Failed",
+                        errorDetails = info.userMessage,
+                        lastSpokenText = chunkText,
+                        httpStatusCode = httpCode,
+                        chunksStreamed = 0,
+                        canRetry = true
+                    )
+
+                    val isZeroQuota = errBody.lowercase().let { it.contains("limit: 0") || it.contains("limit:0") }
+                    // NEVER retry 400, 401, 403, 404 or zero-quota errors
+                    if (!info.isRetryable || isZeroQuota || attempt == maxAttempts) {
+                        break
+                    }
+
+                    _diagnosticState.value = _diagnosticState.value.copy(
+                        requestStatus = "Retrying ($attempt/${maxAttempts - 1}) after HTTP $httpCode..."
+                    )
+                    delay(backoffMs)
+                    backoffMs *= 2
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (genId != speechGenerationId.get()) {
+                    return@withLock StreamResult.Failure(null, "Speech interrupted by user.", isPermanent = false)
+                }
+                lastErrorMsg = "Network error during Gemini TTS stream: ${e.localizedMessage ?: "Check connection"}"
+                _diagnosticState.value = TtsDiagnosticState(
+                    selectedModel = cleanModel,
+                    selectedVoice = voiceName,
+                    connectionStatus = "Network Error",
+                    requestStatus = "Failed",
+                    generationTimeMs = System.currentTimeMillis() - requestStartedMs,
+                    playbackStatus = "Failed",
+                    errorDetails = lastErrorMsg,
+                    lastSpokenText = chunkText,
+                    canRetry = true
+                )
+                if (attempt == maxAttempts) break
+                delay(backoffMs)
+                backoffMs *= 2
+            } finally {
+                if (activeNetworkCall === call) activeNetworkCall = null
+                _speechAmplitude.value = 0f
+                try {
+                    streamTrack?.let {
+                        if (it.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                            it.stop()
+                        }
+                        it.release()
+                    }
+                } catch (_: Exception) {}
+                if (activeAudioTrack == streamTrack) activeAudioTrack = null
+            }
+        }
+
+        return@withLock StreamResult.Failure(
+            httpCode = lastCode,
+            reason = lastErrorMsg,
+            isPermanent = lastIsPermanent
+        )
+    }
+
+    /**
+     * Plays cached PCM bytes directly while updating `speechAmplitude` in sync with each audio slice.
+     */
+    private suspend fun playPcmWithAmplitudeSuspend(
+        pcmData: ByteArray,
+        sampleRate: Int,
+        genId: Long,
+        speechSpeed: Float,
+        onStart: () -> Unit
+    ) = withContext(Dispatchers.IO) {
+        val validLength = pcmData.size and -2
+        if (validLength <= 0 || genId != speechGenerationId.get()) return@withContext
+
+        var track: AudioTrack? = null
+        val safeSpeed = speechSpeed.coerceIn(0.65f, 1.8f)
+
+        try {
+            val minBuf = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBuf <= 0) return@withContext
+
+            val streamBufSize = maxOf(minBuf * 2, 16384)
+            track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(streamBufSize)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+
+            if (track.state != AudioTrack.STATE_INITIALIZED || genId != speechGenerationId.get()) return@withContext
+
+            activeAudioTrack = track
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && safeSpeed != 1.0f) {
+                try {
+                    track.playbackParams = PlaybackParams().setSpeed(safeSpeed)
+                } catch (_: Exception) {}
+            }
+
+            val startedAt = System.currentTimeMillis()
+            onStart()
+            track.setVolume(1.0f)
+            track.play()
+
+            var offset = 0
+            while (offset < validLength && isActive && genId == speechGenerationId.get()) {
+                val sliceLen = minOf(STREAM_AMPLITUDE_SLICE_BYTES, validLength - offset)
+                _speechAmplitude.value = GeminiTtsParser.computeNormalizedAmplitude(pcmData, offset, sliceLen)
+                val written = track.write(pcmData, offset, sliceLen)
+                if (written <= 0) break
+                offset += written
+            }
+
+            if (genId == speechGenerationId.get() && isActive) {
+                val totalAudioMs = ((validLength * 1000L) / (sampleRate * 2L) / safeSpeed).toLong()
+                val elapsed = System.currentTimeMillis() - startedAt
+                val remaining = (totalAudioMs - elapsed).coerceAtLeast(0L)
+                var waited = 0L
+                while (waited < remaining + 120L && genId == speechGenerationId.get()) {
+                    val step = minOf(45L, (remaining + 120L) - waited)
+                    delay(step)
+                    waited += step
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.e("ElevenLabsClient", "Cached AudioTrack playback error", e)
+        } finally {
+            _speechAmplitude.value = 0f
+            try {
+                track?.let {
+                    if (it.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        it.stop()
+                    }
+                    it.release()
+                }
+            } catch (_: Exception) {}
+            if (activeAudioTrack == track) activeAudioTrack = null
+        }
+    }
+
+    /**
+     * Optional ElevenLabs BYOK playback when user explicitly configures an ElevenLabs key.
      */
     private suspend fun speakWithElevenLabs(
         cleanText: String,
@@ -655,7 +1251,7 @@ class ElevenLabsClient(private val context: Context) {
                         }
                         if (code == 429 || code == 409) {
                             hitRateLimit = true
-                            elevenLabsCooldownUntilMs = System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
+                            elevenLabsCooldownUntilMs = System.currentTimeMillis() + 12_000L
                             httpError = "ElevenLabs temporarily busy (HTTP $code)."
                             if (attempt == 1) {
                                 delay(650L)
@@ -665,7 +1261,7 @@ class ElevenLabsClient(private val context: Context) {
                         } else if (code >= 500) {
                             httpError = "ElevenLabs temporary server error (HTTP $code)"
                             if (attempt == 1) {
-                                delay(500L)
+                                delay(650L)
                                 continue
                             }
                             break
@@ -680,7 +1276,7 @@ class ElevenLabsClient(private val context: Context) {
                 resultBytes
             }
 
-            if (audioBytes != null && audioBytes.size > 200 && genId == speechGenerationId) {
+            if (audioBytes != null && audioBytes.size > 200 && genId == speechGenerationId.get()) {
                 if (cleanText.length <= 160) {
                     saveBytesToDiskCache(cachedMp3, audioBytes)
                 }
@@ -699,96 +1295,9 @@ class ElevenLabsClient(private val context: Context) {
     }
 
     /**
-     * Synthesizes & plays speech with Gemini Neural Voice using persistent disk + RAM cache
-     * and single-call sequential playback (zero parallel burst 429s).
+     * Splits multi-sentence text into natural sentence segments for fast streaming pipelining.
      */
-    private suspend fun speakWithGeminiTts(
-        cleanText: String,
-        geminiKey: String,
-        genId: Long,
-        speechSpeed: Float,
-        allowRateLimitRetry: Boolean,
-        onStarted: () -> Unit
-    ): String? {
-        if (geminiKey.isBlank()) return "Gemini API key missing."
-        val chunks = splitIntoFastSpeechChunks(cleanText, maxChunkChars = 600)
-
-        var playedAnyChunk = false
-        var lastErrorReason: String? = null
-
-        suspend fun fetchChunk(chunk: String): GeminiTtsOutcome {
-            loadCachedGeminiPcm(chunk)?.let { cached ->
-                return GeminiTtsOutcome.Success(
-                    audioBytes = cached.pcmBytes,
-                    fileExtension = "pcm",
-                    modelUsed = "cache",
-                    isRawPcm = true,
-                    sampleRate = cached.sampleRate
-                )
-            }
-            return synthesizeWithGeminiTts(chunk, geminiKey, allowRateLimitRetry).also { res ->
-                if (res is GeminiTtsOutcome.Success && res.isRawPcm && chunk.length <= MAX_CACHE_PHRASE_CHARS) {
-                    saveCachedGeminiPcm(chunk, res.audioBytes, res.sampleRate)
-                }
-            }
-        }
-
-        for (i in chunks.indices) {
-            if (genId != speechGenerationId) break
-
-            val outcome = fetchChunk(chunks[i])
-            if (genId != speechGenerationId) break
-
-            when (outcome) {
-                is GeminiTtsOutcome.Success -> {
-                    playedAnyChunk = true
-                    if (outcome.isRawPcm) {
-                        playPcmDirectSuspend(
-                            pcmData = outcome.audioBytes,
-                            sampleRate = outcome.sampleRate,
-                            genId = genId,
-                            speechSpeed = speechSpeed,
-                            onStart = onStarted,
-                            onEnd = {}
-                        )
-                    } else {
-                        val cacheFile = File(
-                            context.cacheDir,
-                            "myraa_gemini_speech_${System.currentTimeMillis()}.${outcome.fileExtension}"
-                        )
-                        FileOutputStream(cacheFile).use { it.write(outcome.audioBytes) }
-                        playAudioFileSuspend(
-                            file = cacheFile,
-                            genId = genId,
-                            speechSpeed = speechSpeed,
-                            onStart = onStarted,
-                            onEnd = {}
-                        )
-                    }
-                }
-                is GeminiTtsOutcome.Failure -> {
-                    lastErrorReason = outcome.reason
-                    Log.w("ElevenLabsClient", "Gemini TTS chunk $i failed: ${outcome.reason}")
-                    if (outcome.reason.contains("429") ||
-                        outcome.reason.contains("409") ||
-                        outcome.reason.contains("busy", ignoreCase = true)
-                    ) break
-                }
-            }
-        }
-
-        return if (playedAnyChunk || genId != speechGenerationId) {
-            null
-        } else {
-            lastErrorReason ?: "Gemini AI voice temporarily busy."
-        }
-    }
-
-    /**
-     * Keeps typical replies in a single fast request (<= 140 chars) while splitting longer multi-sentence
-     * answers into clean sentence groups for sequential prefetch pipelining.
-     */
-    internal fun splitIntoFastSpeechChunks(text: String, maxChunkChars: Int = 140): List<String> {
+    internal fun splitIntoFastSpeechChunks(text: String, maxChunkChars: Int = 160): List<String> {
         val clean = text.trim()
         if (clean.length <= maxChunkChars) return listOf(clean)
 
@@ -815,268 +1324,11 @@ class ElevenLabsClient(private val context: Context) {
         return chunks.ifEmpty { listOf(clean) }
     }
 
-    private sealed class GeminiTtsOutcome {
-        data class Success(
-            val audioBytes: ByteArray,
-            val fileExtension: String,
-            val modelUsed: String,
-            val isRawPcm: Boolean = false,
-            val sampleRate: Int = 24000
-        ) : GeminiTtsOutcome()
-        data class Failure(val reason: String) : GeminiTtsOutcome()
-    }
-
-    private suspend fun synthesizeWithGeminiTts(
-        text: String,
-        geminiApiKey: String,
-        allowRateLimitRetry: Boolean = true
-    ): GeminiTtsOutcome = withContext(Dispatchers.IO) {
-        val cleanKey = geminiApiKey.trim()
-        if (cleanKey.isBlank()) {
-            return@withContext GeminiTtsOutcome.Failure("Gemini API key is missing.")
-        }
-
-        ttsSynthesisMutex.withLock {
-            val queue = ArrayDeque<String>()
-            val attempted = mutableSetOf<String>()
-            verifiedTtsModelByKey[cleanKey]?.let { if (!zeroQuotaModels.contains(it)) queue.add(it) }
-            discoveredTtsModelsCache[cleanKey]?.forEach {
-                if (!zeroQuotaModels.contains(it) && !queue.contains(it)) queue.add(it)
-            }
-            DEFAULT_GEMINI_TTS_MODELS.forEach {
-                if (!zeroQuotaModels.contains(it) && !queue.contains(it)) queue.add(it)
-            }
-            if (queue.isEmpty()) {
-                queue.add(DEFAULT_GEMINI_TTS_MODELS.first())
-            }
-
-            var didDiscovery = false
-            var lastError = "Gemini AI Voice temporarily busy."
-            var sawTransientBusy = false
-            val spokenDirectiveText = text.trim()
-
-            while (queue.isNotEmpty()) {
-                val model = queue.removeFirst().trim().removePrefix("models/")
-                if (!attempted.add(model)) continue
-
-                val cooldownUntil = modelCooldownUntilMs[model] ?: 0L
-                val remainingCooldown = cooldownUntil - System.currentTimeMillis()
-                if (remainingCooldown > 0L) {
-                    if (allowRateLimitRetry && remainingCooldown <= 2_600L && queue.isEmpty()) {
-                        delay(remainingCooldown.coerceAtMost(2_200L))
-                    } else {
-                        sawTransientBusy = true
-                        continue
-                    }
-                }
-
-                try {
-                    val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
-                    val payload = JSONObject().apply {
-                        put("contents", JSONArray().apply {
-                            put(JSONObject().apply {
-                                put("parts", JSONArray().apply {
-                                    put(JSONObject().put("text", spokenDirectiveText))
-                                })
-                            })
-                        })
-                        put("generationConfig", JSONObject().apply {
-                            put("responseModalities", JSONArray().put("AUDIO"))
-                            put("speechConfig", JSONObject().apply {
-                                put("voiceConfig", JSONObject().apply {
-                                    put("prebuiltVoiceConfig", JSONObject().apply {
-                                        put("voiceName", GEMINI_VOICE_MAHI)
-                                    })
-                                })
-                            })
-                        })
-                    }
-
-                    val body = payload.toString().toRequestBody("application/json".toMediaType())
-                    val request = Request.Builder()
-                        .url(url)
-                        .addHeader("x-goog-api-key", cleanKey)
-                        .addHeader("Content-Type", "application/json")
-                        .post(body)
-                        .build()
-
-                    var code = 0
-                    var respBody = ""
-                    var retryAfterMs = 1100L
-                    val maxCalls = if (allowRateLimitRetry) 2 else 1
-
-                    for (callAttempt in 1..maxCalls) {
-                        val outcome = NetworkRetryHelper.withExponentialBackoff(maxAttempts = 2) {
-                            val call = client.newCall(request)
-                            activeNetworkCall = call
-                            try {
-                                call.execute().use { resp ->
-                                    val ra = resp.header("Retry-After")?.toLongOrNull()?.times(1000L)
-                                    Triple(resp.code, resp.body?.string() ?: "", ra)
-                                }
-                            } finally {
-                                if (activeNetworkCall === call) activeNetworkCall = null
-                            }
-                        }
-                        code = outcome.first
-                        respBody = outcome.second
-                        val lowerErr = respBody.lowercase()
-                        val isZeroQuota = lowerErr.contains("limit: 0") || lowerErr.contains("limit:0")
-                        val bodyRetryMs = Regex("retry in\\s+([0-9]+(?:\\.[0-9]+)?)s", RegexOption.IGNORE_CASE)
-                            .find(respBody)?.groupValues?.get(1)?.toDoubleOrNull()?.times(1000.0)?.toLong()
-                        val resolvedDelay = bodyRetryMs ?: outcome.third
-                        if (resolvedDelay != null) {
-                            retryAfterMs = resolvedDelay.coerceIn(550L, 2200L)
-                        } else if (code == 409) {
-                            retryAfterMs = 550L
-                        }
-                        if (isZeroQuota) {
-                            zeroQuotaModels.add(model)
-                        }
-                        val isRetryableStatus = code == 429 || code == 409 || code in 500..599
-                        if (!isRetryableStatus || isZeroQuota || callAttempt == maxCalls) break
-                        delay(retryAfterMs)
-                    }
-
-                    if (code in 200..299 && respBody.isNotBlank()) {
-                        val extracted = extractAudioFromGeminiResponse(respBody)
-                        if (extracted != null) {
-                            verifiedTtsModelByKey[cleanKey] = model
-                            modelCooldownUntilMs.remove(model)
-                            zeroQuotaModels.remove(model)
-                            return@withLock extracted.copy(modelUsed = model)
-                        } else {
-                            lastError = "Gemini TTS ($model) returned no audio bytes."
-                        }
-                    } else if (code == 429 || code == 409 || code in 500..599) {
-                        sawTransientBusy = true
-                        val isZeroQuota = code == 429 && respBody.lowercase().let { it.contains("limit: 0") || it.contains("limit:0") }
-                        val cooldownDuration = if (isZeroQuota) ZERO_QUOTA_COOLDOWN_MS else RATE_LIMIT_COOLDOWN_MS
-                        modelCooldownUntilMs[model] = System.currentTimeMillis() + cooldownDuration
-                        lastError = "Gemini Voice abhi busy hai (HTTP $code)."
-                        if (!didDiscovery && code == 409) {
-                            didDiscovery = true
-                            val liveTts = discoverGeminiTtsModels(cleanKey)
-                            liveTts.asReversed().forEach { m ->
-                                if (!attempted.contains(m) && !queue.contains(m)) {
-                                    queue.addFirst(m)
-                                }
-                            }
-                        }
-                    } else {
-                        lastError = "HTTP $code"
-                        if (code == 404 && verifiedTtsModelByKey[cleanKey] == model) {
-                            verifiedTtsModelByKey.remove(cleanKey)
-                        }
-                        if (code == 401 || code == 403) {
-                            return@withLock GeminiTtsOutcome.Failure("Gemini API key unauthorized ($code).")
-                        }
-                        if (!didDiscovery && (code == 404 || code == 400)) {
-                            didDiscovery = true
-                            val liveTts = discoverGeminiTtsModels(cleanKey)
-                            liveTts.asReversed().forEach { m ->
-                                if (!attempted.contains(m) && !queue.contains(m)) {
-                                    queue.addFirst(m)
-                                }
-                            }
-                        }
-                    }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (e: Exception) {
-                    lastError = e.localizedMessage ?: "Network error"
-                    Log.w("ElevenLabsClient", "Gemini TTS error with $model", e)
-                }
-            }
-
-            if (sawTransientBusy) {
-                GeminiTtsOutcome.Failure(lastError)
-            } else {
-                GeminiTtsOutcome.Failure(lastError)
-            }
-        }
-    }
-
-    private fun discoverGeminiTtsModels(geminiApiKey: String): List<String> {
-        return try {
-            val request = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
-                .addHeader("x-goog-api-key", geminiApiKey)
-                .get()
-                .build()
-            client.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) return emptyList()
-                val raw = resp.body?.string() ?: return emptyList()
-                val modelsArr = JSONObject(raw).optJSONArray("models") ?: return emptyList()
-                val ttsModels = mutableListOf<String>()
-                for (i in 0 until modelsArr.length()) {
-                    val obj = modelsArr.optJSONObject(i) ?: continue
-                    val shortName = obj.optString("name", "").trim().removePrefix("models/")
-                    if (!shortName.startsWith("gemini-", ignoreCase = true)) continue
-                    if (!shortName.contains("tts", ignoreCase = true)) continue
-                    val methods = obj.optJSONArray("supportedGenerationMethods")
-                    var supportsGenerate = false
-                    if (methods != null) {
-                        for (m in 0 until methods.length()) {
-                            if (methods.optString(m) == "generateContent") {
-                                supportsGenerate = true
-                                break
-                            }
-                        }
-                    }
-                    if (supportsGenerate) ttsModels += shortName
-                }
-                val sorted = ttsModels.distinct().sortedBy { if (it.contains("flash", ignoreCase = true)) 0 else 1 }
-                if (sorted.isNotEmpty()) {
-                    discoveredTtsModelsCache[geminiApiKey] = sorted
-                }
-                sorted
-            }
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
-    private fun extractAudioFromGeminiResponse(rawJson: String): GeminiTtsOutcome.Success? {
-        return try {
-            val root = JSONObject(rawJson)
-            val candidates = root.optJSONArray("candidates") ?: return null
-            if (candidates.length() == 0) return null
-            val parts = candidates.getJSONObject(0).optJSONObject("content")?.optJSONArray("parts") ?: return null
-            for (i in 0 until parts.length()) {
-                val inlineData = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
-                val b64 = inlineData.optString("data", "")
-                if (b64.isBlank()) continue
-                val mimeType = inlineData.optString("mimeType", "audio/L16;codec=pcm;rate=24000")
-                val rawBytes = Base64.decode(b64, Base64.DEFAULT)
-                if (rawBytes.size < 64) continue
-
-                val isRiffWav = rawBytes.size >= 4 &&
-                    rawBytes[0] == 'R'.code.toByte() &&
-                    rawBytes[1] == 'I'.code.toByte() &&
-                    rawBytes[2] == 'F'.code.toByte() &&
-                    rawBytes[3] == 'F'.code.toByte()
-                if (isRiffWav) {
-                    return GeminiTtsOutcome.Success(rawBytes, "wav", "", isRawPcm = false)
-                }
-                if (mimeType.contains("mpeg", ignoreCase = true) || mimeType.contains("mp3", ignoreCase = true)) {
-                    return GeminiTtsOutcome.Success(rawBytes, "mp3", "", isRawPcm = false)
-                }
-                val sampleRate = Regex("rate=(\\d+)").find(mimeType)?.groupValues?.get(1)?.toIntOrNull() ?: 24000
-                return GeminiTtsOutcome.Success(rawBytes, "pcm", "", isRawPcm = true, sampleRate = sampleRate)
-            }
-            null
-        } catch (e: Exception) {
-            Log.w("ElevenLabsClient", "Failed to parse Gemini TTS audio response", e)
-            null
-        }
-    }
-
-    private fun loadCachedGeminiPcm(text: String): CachedPcmAudio? {
-        val memKey = "${GEMINI_VOICE_MAHI}:${text.lowercase()}"
+    private fun loadCachedGeminiPcm(text: String, modelId: String, voiceName: String): CachedPcmAudio? {
+        val memKey = "${modelId}|${voiceName}:${text.lowercase()}"
         phrasePcmCache[memKey]?.let { return it }
 
-        val hash = cacheHash("gemini|$GEMINI_VOICE_MAHI|${text.lowercase()}")
+        val hash = cacheHash("gemini|$modelId|$voiceName|${text.lowercase()}")
         val diskFile = ttsDiskCacheDir.listFiles { _, name -> name.startsWith("${hash}_") && name.endsWith(".pcm") }
             ?.firstOrNull() ?: return null
         return try {
@@ -1097,13 +1349,19 @@ class ElevenLabsClient(private val context: Context) {
         }
     }
 
-    private fun saveCachedGeminiPcm(text: String, pcmBytes: ByteArray, sampleRate: Int) {
+    private fun saveCachedGeminiPcm(
+        text: String,
+        modelId: String,
+        voiceName: String,
+        pcmBytes: ByteArray,
+        sampleRate: Int
+    ) {
         if (pcmBytes.size < 64) return
-        val memKey = "${GEMINI_VOICE_MAHI}:${text.lowercase()}"
+        val memKey = "${modelId}|${voiceName}:${text.lowercase()}"
         if (phrasePcmCache.size > 64) phrasePcmCache.clear()
         phrasePcmCache[memKey] = CachedPcmAudio(pcmBytes, sampleRate)
 
-        val hash = cacheHash("gemini|$GEMINI_VOICE_MAHI|${text.lowercase()}")
+        val hash = cacheHash("gemini|$modelId|$voiceName|${text.lowercase()}")
         val outFile = File(ttsDiskCacheDir, "${hash}_${sampleRate}.pcm")
         saveBytesToDiskCache(outFile, pcmBytes)
     }
@@ -1159,160 +1417,6 @@ class ElevenLabsClient(private val context: Context) {
         } catch (_: Exception) {}
     }
 
-    private suspend fun playPcmDirectSuspend(
-        pcmData: ByteArray,
-        sampleRate: Int,
-        genId: Long,
-        speechSpeed: Float,
-        onStart: () -> Unit,
-        onEnd: () -> Unit
-    ) = withContext(Dispatchers.IO) {
-        val validLength = pcmData.size and -2
-        if (validLength <= 0 || genId != speechGenerationId) {
-            onEnd()
-            return@withContext
-        }
-
-        var track: AudioTrack? = null
-        var fallbackToWav = false
-        val safeSpeed = speechSpeed.coerceIn(0.85f, 1.4f)
-
-        try {
-            val minBuf = AudioTrack.getMinBufferSize(
-                sampleRate,
-                AudioFormat.CHANNEL_OUT_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            )
-            if (minBuf <= 0) {
-                fallbackToWav = true
-            } else {
-                val streamBufSize = maxOf(minBuf * 2, 16384)
-                track = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(sampleRate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(streamBufSize)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build()
-
-                if (track.state != AudioTrack.STATE_INITIALIZED || genId != speechGenerationId) {
-                    fallbackToWav = genId == speechGenerationId
-                } else {
-                    activeAudioTrack = track
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && safeSpeed != 1.0f) {
-                        try {
-                            track.playbackParams = PlaybackParams().setSpeed(safeSpeed)
-                        } catch (_: Exception) {}
-                    }
-                    val initialWrite = minOf(streamBufSize, validLength)
-                    var offset = 0
-                    if (initialWrite > 0) {
-                        val preWritten = track.write(pcmData, 0, initialWrite)
-                        if (preWritten > 0) {
-                            offset = preWritten
-                        }
-                    }
-
-                    val startedAt = System.currentTimeMillis()
-                    onStart()
-                    track.setVolume(1.0f)
-                    track.play()
-
-                    val writeChunk = 8192
-                    while (offset < validLength && isActive && genId == speechGenerationId) {
-                        val toWrite = minOf(writeChunk, validLength - offset)
-                        val written = track.write(pcmData, offset, toWrite)
-                        if (written <= 0) {
-                            if (offset == 0) fallbackToWav = true
-                            break
-                        }
-                        offset += written
-                    }
-
-                    if (!fallbackToWav && genId == speechGenerationId && isActive) {
-                        val totalAudioMs = ((validLength * 1000L) / (sampleRate * 2L) / safeSpeed).toLong()
-                        val elapsed = System.currentTimeMillis() - startedAt
-                        val remaining = (totalAudioMs - elapsed).coerceAtLeast(0L)
-                        delay(remaining + 180L)
-                    }
-                }
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: Exception) {
-            Log.e("ElevenLabsClient", "AudioTrack playback error, trying WAV fallback", e)
-            fallbackToWav = genId == speechGenerationId
-        } finally {
-            try {
-                track?.let {
-                    if (it.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                        it.stop()
-                    }
-                    it.release()
-                }
-            } catch (_: Exception) {}
-            if (activeAudioTrack == track) activeAudioTrack = null
-        }
-
-        if (fallbackToWav && genId == speechGenerationId) {
-            val wavFile = File(context.cacheDir, "myraa_pcm_fallback_${System.currentTimeMillis()}.wav")
-            try {
-                writePcm16AsWavFile(pcmData, validLength, sampleRate, wavFile)
-                playAudioFileSuspend(wavFile, genId, speechSpeed, onStart, onEnd)
-                return@withContext
-            } catch (ce: CancellationException) {
-                try { wavFile.delete() } catch (_: Exception) {}
-                throw ce
-            } catch (e: Exception) {
-                Log.e("ElevenLabsClient", "WAV fallback playback failed", e)
-                try { wavFile.delete() } catch (_: Exception) {}
-            }
-        }
-
-        onEnd()
-    }
-
-    private fun writePcm16AsWavFile(pcmData: ByteArray, dataLength: Int, sampleRate: Int, outFile: File) {
-        val byteRate = sampleRate * 1 * 16 / 8
-        val chunkSize = 36 + dataLength
-        FileOutputStream(outFile).use { out ->
-            fun writeIntLE(v: Int) {
-                out.write(v and 0xFF)
-                out.write((v shr 8) and 0xFF)
-                out.write((v shr 16) and 0xFF)
-                out.write((v shr 24) and 0xFF)
-            }
-            fun writeShortLE(v: Int) {
-                out.write(v and 0xFF)
-                out.write((v shr 8) and 0xFF)
-            }
-            out.write("RIFF".toByteArray(Charsets.US_ASCII))
-            writeIntLE(chunkSize)
-            out.write("WAVE".toByteArray(Charsets.US_ASCII))
-            out.write("fmt ".toByteArray(Charsets.US_ASCII))
-            writeIntLE(16)
-            writeShortLE(1)
-            writeShortLE(1)
-            writeIntLE(sampleRate)
-            writeIntLE(byteRate)
-            writeShortLE(2)
-            writeShortLE(16)
-            out.write("data".toByteArray(Charsets.US_ASCII))
-            writeIntLE(dataLength)
-            out.write(pcmData, 0, dataLength)
-        }
-    }
-
     private suspend fun playAudioFileSuspend(
         file: File,
         genId: Long,
@@ -1327,7 +1431,7 @@ class ElevenLabsClient(private val context: Context) {
             }
         }
         mainHandler.post {
-            if (genId != speechGenerationId) {
+            if (genId != speechGenerationId.get()) {
                 try { file.delete() } catch (_: Exception) {}
                 onEnd()
                 if (cont.isActive) cont.resume(Unit)
@@ -1363,7 +1467,7 @@ class ElevenLabsClient(private val context: Context) {
                 }
 
                 mp.setOnPreparedListener { preparedMp ->
-                    if (genId != speechGenerationId || activeMediaPlayer !== preparedMp) {
+                    if (genId != speechGenerationId.get() || activeMediaPlayer !== preparedMp) {
                         isMediaPlayerPrepared = false
                         try {
                             preparedMp.setOnPreparedListener(null)
@@ -1379,7 +1483,7 @@ class ElevenLabsClient(private val context: Context) {
                     onStart()
                     preparedMp.start()
 
-                    val safeSpeed = speechSpeed.coerceIn(0.85f, 1.4f)
+                    val safeSpeed = speechSpeed.coerceIn(0.65f, 1.8f)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && safeSpeed != 1.0f) {
                         try {
                             preparedMp.playbackParams = preparedMp.playbackParams.setSpeed(safeSpeed)
@@ -1410,7 +1514,7 @@ class ElevenLabsClient(private val context: Context) {
                         errorMp.setOnErrorListener(null)
                         errorMp.release()
                     } catch (_: Exception) {}
-                    if (activeMediaPlayer == errorMp) activeMediaPlayer = null
+                    if (activeAudioTrack == null && activeMediaPlayer == errorMp) activeMediaPlayer = null
                     safeFinish()
                     true
                 }
@@ -1443,13 +1547,14 @@ class ElevenLabsClient(private val context: Context) {
     }
 
     fun stopSpeaking() {
-        speechGenerationId++
+        speechGenerationId.incrementAndGet()
         activeSpeechJob?.cancel()
         activeSpeechJob = null
         try {
             activeNetworkCall?.cancel()
         } catch (_: Exception) {}
         activeNetworkCall = null
+        _speechAmplitude.value = 0f
         mainHandler.removeCallbacksAndMessages(null)
         releaseMediaPlayerOnly()
         try {
@@ -1465,191 +1570,17 @@ class ElevenLabsClient(private val context: Context) {
             Log.e("ElevenLabsClient", "Error stopping AudioTrack", e)
         }
         activeAudioTrack = null
-        try {
-            localBackupTts?.stop()
-        } catch (_: Exception) {}
-        abandonSpeechAudioFocus()
-    }
-
-    /**
-     * Zero-Limit Unlimited Backup Voice Engine:
-     * Used ONLY as instant automatic failover when Gemini Cloud TTS hits 429/409/quota limits
-     * so MYRAA ALWAYS speaks every AI answer aloud with zero error banner and zero latency stall.
-     */
-    private suspend fun ensureLocalBackupTts(): TextToSpeech? {
-        localBackupTts?.let { existing ->
-            if (localBackupTtsReady) return existing
-        }
-
-        val initDeferred = CompletableDeferred<Boolean>()
-        mainHandler.post {
-            synchronized(localTtsInitLock) {
-                val already = localBackupTts
-                if (already != null && localBackupTtsReady) {
-                    initDeferred.complete(true)
-                    return@synchronized
-                }
-                try {
-                    val listener = TextToSpeech.OnInitListener { status ->
-                        val ok = status == TextToSpeech.SUCCESS
-                        localBackupTtsReady = ok
-                        if (!initDeferred.isCompleted) {
-                            initDeferred.complete(ok)
-                        }
-                    }
-                    // Prefer Google Speech Services HD engine cleanly; fall back to system default
-                    val created = try {
-                        TextToSpeech(context.applicationContext, listener, "com.google.android.tts")
-                    } catch (_: Exception) {
-                        TextToSpeech(context.applicationContext, listener)
-                    }
-                    localBackupTts = created
-                } catch (e: Exception) {
-                    Log.w("ElevenLabsClient", "Local backup TTS unavailable", e)
-                    localBackupTtsReady = false
-                    if (!initDeferred.isCompleted) initDeferred.complete(false)
-                }
-            }
-        }
-
-        val ok = withTimeoutOrNull(1_800L) { initDeferred.await() } ?: false
-        return if (ok) localBackupTts else null
-    }
-
-    private fun configureWarmIndianFemaleVoice(tts: TextToSpeech, speechSpeed: Float) {
-        try {
-            val hiLocale = Locale.forLanguageTag("hi-IN")
-            val enInLocale = Locale.forLanguageTag("en-IN")
-            val hiSupport = tts.isLanguageAvailable(hiLocale)
-            val targetLocale = if (hiSupport >= TextToSpeech.LANG_AVAILABLE) hiLocale else enInLocale
-            tts.language = targetLocale
-
-            val availableVoices = try { tts.voices?.toList().orEmpty() } catch (_: Exception) { emptyList() }
-            val preferredFemaleVoice = availableVoices
-                .filter { v ->
-                    val tag = v.locale.toLanguageTag().lowercase()
-                    tag.startsWith("hi-in") || tag.startsWith("en-in") || tag.startsWith("hi")
-                }
-                .sortedWith(
-                    compareBy<android.speech.tts.Voice>(
-                        // Prefer Hindi Indian voices first for natural Hinglish pronunciation
-                        { if (it.locale.toLanguageTag().lowercase().startsWith("hi-in")) 0 else 1 },
-                        // Prefer offline-ready installed HD female signatures (hia/hid/hie/ena)
-                        {
-                            val n = it.name.lowercase()
-                            when {
-                                n.contains("hia") || n.contains("hid") || n.contains("hie") || n.contains("ena") || n.contains("female") -> 0
-                                else -> 1
-                            }
-                        },
-                        { if (!it.isNetworkConnectionRequired) 0 else 1 },
-                        { -it.quality }
-                    )
-                )
-                .firstOrNull()
-
-            if (preferredFemaleVoice != null) {
-                tts.voice = preferredFemaleVoice
-            }
-            tts.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
+        if (_diagnosticState.value.playbackStatus == "Playing" || _diagnosticState.value.playbackStatus == "Buffering") {
+            _diagnosticState.value = _diagnosticState.value.copy(
+                requestStatus = "Interrupted",
+                playbackStatus = "Stopped"
             )
-            tts.setPitch(1.06f)
-            tts.setSpeechRate((speechSpeed * 1.04f).coerceIn(0.85f, 1.45f))
-        } catch (e: Exception) {
-            Log.w("ElevenLabsClient", "Voice profile tuning warning", e)
         }
-    }
-
-    private suspend fun speakWithUnlimitedLocalVoice(
-        text: String,
-        genId: Long,
-        speechSpeed: Float,
-        onStart: () -> Unit
-    ): Boolean {
-        if (genId != speechGenerationId || text.isBlank()) return false
-        val tts = ensureLocalBackupTts() ?: return false
-        if (genId != speechGenerationId) return false
-
-        configureWarmIndianFemaleVoice(tts, speechSpeed)
-
-        val utteranceId = "myraa_local_${genId}_${System.currentTimeMillis()}"
-        val estimatedTimeoutMs = (text.length * 130L + 2_500L).coerceIn(3_500L, 18_000L)
-
-        return withTimeoutOrNull(estimatedTimeoutMs) {
-            suspendCancellableCoroutine { cont ->
-                val finished = java.util.concurrent.atomic.AtomicBoolean(false)
-                fun finishOnce(success: Boolean) {
-                    if (finished.compareAndSet(false, true)) {
-                        try {
-                            tts.setOnUtteranceProgressListener(null)
-                        } catch (_: Exception) {}
-                        if (cont.isActive) cont.resume(success)
-                    }
-                }
-
-                cont.invokeOnCancellation {
-                    try {
-                        tts.setOnUtteranceProgressListener(null)
-                        tts.stop()
-                    } catch (_: Exception) {}
-                }
-
-                tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(id: String?) {
-                        if (id == utteranceId && genId == speechGenerationId) {
-                            onStart()
-                        }
-                    }
-
-                    override fun onDone(id: String?) {
-                        if (id == utteranceId) {
-                            finishOnce(true)
-                        }
-                    }
-
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(id: String?) {
-                        if (id == utteranceId) {
-                            finishOnce(false)
-                        }
-                    }
-
-                    override fun onError(id: String?, errorCode: Int) {
-                        if (id == utteranceId) {
-                            finishOnce(false)
-                        }
-                    }
-
-                    override fun onStop(id: String?, interrupted: Boolean) {
-                        if (id == utteranceId) {
-                            finishOnce(!interrupted)
-                        }
-                    }
-                })
-
-                val params = Bundle().apply {
-                    putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
-                }
-                val speakStatus = tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-                if (speakStatus != TextToSpeech.SUCCESS) {
-                    finishOnce(false)
-                }
-            }
-        } ?: false
+        abandonSpeechAudioFocus()
     }
 
     fun shutdown() {
         stopSpeaking()
-        try {
-            localBackupTts?.stop()
-            localBackupTts?.shutdown()
-        } catch (_: Exception) {}
-        localBackupTts = null
-        localBackupTtsReady = false
         clientScope.cancel()
     }
 }

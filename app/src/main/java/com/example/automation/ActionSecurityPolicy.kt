@@ -29,7 +29,9 @@ enum class AllowlistedAction(val actionKey: String, val defaultRisk: ActionRiskL
     ACCESSIBILITY("ACCESSIBILITY", ActionRiskLevel.MEDIUM),
     SCREEN_CLICK("SCREEN_CLICK", ActionRiskLevel.MEDIUM),
     SCREEN_TYPE("SCREEN_TYPE", ActionRiskLevel.MEDIUM),
-    BUILD_WEBSITE("BUILD_WEBSITE", ActionRiskLevel.LOW);
+    BUILD_WEBSITE("BUILD_WEBSITE", ActionRiskLevel.LOW),
+    SWITCH_ASSISTANT("SWITCH_ASSISTANT", ActionRiskLevel.LOW),
+    WAKE_MYRAA("WAKE_MYRAA", ActionRiskLevel.LOW);
 
     companion object {
         fun fromKey(key: String): AllowlistedAction? {

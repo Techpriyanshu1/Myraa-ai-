@@ -4,6 +4,7 @@ import android.graphics.Matrix
 import android.view.TextureView
 import android.view.View
 import androidx.annotation.OptIn
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,6 +16,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -55,6 +65,7 @@ import com.example.voice.CompanionState
 fun VideoAvatarPlayer(
     companionState: CompanionState,
     isScreenShareActive: Boolean = false,
+    speechAmplitude: Float = 0f,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -194,9 +205,14 @@ fun VideoAvatarPlayer(
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        MyraaBrandIcon(
+                            size = 18.dp,
+                            showThemeFrame = false
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
                         Box(
                             modifier = Modifier
-                                .size(8.dp)
+                                .size(7.dp)
                                 .clip(CircleShape)
                                 .background(
                                     when (companionState) {
@@ -208,7 +224,7 @@ fun VideoAvatarPlayer(
                                     }
                                 )
                         )
-                        Spacer(modifier = Modifier.width(7.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = when (companionState) {
                                 CompanionState.LISTENING -> "MYRAA • LISTENING"
@@ -247,6 +263,49 @@ fun VideoAvatarPlayer(
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 letterSpacing = 0.5.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (companionState == CompanionState.TALKING) {
+                val talkTransition = rememberInfiniteTransition(label = "video_talk_wave")
+                val talkPhase by talkTransition.animateFloat(
+                    initialValue = 0f,
+                    targetValue = (Math.PI * 2.0).toFloat(),
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 750, easing = LinearEasing),
+                        repeatMode = RepeatMode.Restart
+                    ),
+                    label = "video_talk_phase"
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color(0xAA050810))
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Canvas(
+                        modifier = Modifier
+                            .width(96.dp)
+                            .height(18.dp)
+                    ) {
+                        val bars = 11
+                        val spacing = 3.dp.toPx()
+                        val w = ((this.size.width - spacing * (bars - 1)) / bars).coerceAtLeast(2f)
+                        val amp = speechAmplitude.coerceIn(0.14f, 1f)
+                        val midY = this.size.height / 2f
+                        for (i in 0 until bars) {
+                            val dist = kotlin.math.abs(i - bars / 2) / (bars / 2f)
+                            val mod = 0.55f + 0.45f * kotlin.math.abs(kotlin.math.sin(talkPhase.toDouble() + i * 0.7)).toFloat()
+                            val h = maxOf(3.dp.toPx(), this.size.height * amp * (1f - dist * 0.45f) * mod)
+                            drawRoundRect(
+                                color = Color(0xFFFF4DA6),
+                                topLeft = Offset(i * (w + spacing), midY - h / 2f),
+                                size = Size(w, h),
+                                cornerRadius = CornerRadius(w / 2f)
                             )
                         }
                     }

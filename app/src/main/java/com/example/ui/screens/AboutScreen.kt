@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.MyraaConstants
 import com.example.ui.components.AnimatedAiOrb
+import com.example.ui.components.MyraaBrandIcon
 import com.example.ui.theme.AuroraEmerald
 import com.example.ui.theme.CardGlowBorder
 import com.example.ui.theme.CyanPrimary
@@ -102,10 +103,16 @@ fun AboutScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            AnimatedAiOrb(
-                companionState = CompanionState.IDLE,
-                size = 180.dp
-            )
+            Box(contentAlignment = Alignment.Center) {
+                AnimatedAiOrb(
+                    companionState = CompanionState.IDLE,
+                    size = 190.dp
+                )
+                MyraaBrandIcon(
+                    size = 128.dp,
+                    testTag = "about_myraa_icon"
+                )
+            }
 
             Text(
                 text = MyraaConstants.APP_NAME,
