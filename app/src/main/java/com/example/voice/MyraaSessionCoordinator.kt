@@ -278,7 +278,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
     }
 
     private fun buildConversationContextForBrain(): String {
-        val recent = _conversationHistory.value.takeLast(8)
+        val recent = _conversationHistory.value.takeLast(6)
         if (recent.isEmpty()) return ""
         return recent.joinToString("\n") { turn ->
             "${turn.speakerLabel}: ${turn.text}"
@@ -504,7 +504,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         if (_isEnrollingBossVoice.value) return
         prefs.setBossDisplayName(bossName)
         _isEnrollingBossVoice.value = true
-        _bossEnrollmentStatus.value = "Listening 2.6s — boliye: 'Hey MYRAA, main Priyanshu hoon'..."
+        _bossEnrollmentStatus.value = "Listening 2.6s — boliye: 'Hey MYRAA, yeh meri awaaz hai'..."
 
         coordinatorScope.launch {
             wakeWordManager.setSuppressedForOutputOrCapture(true, _activeAssistant.value)
@@ -661,7 +661,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                         voiceManager.setCompanionState(CompanionState.IDLE)
                     }
                     coordinatorScope.launch {
-                        delay(260L)
+                        delay(120L)
                         val micHoldingSession = _isSessionActive.value && !_isListeningPaused.value
                         if (!micHoldingSession && _isWakeWordEnabled.value) {
                             wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
@@ -680,7 +680,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                         voiceManager.setCompanionState(CompanionState.IDLE)
                     }
                     coordinatorScope.launch {
-                        delay(260L)
+                        delay(120L)
                         val micHoldingSession = _isSessionActive.value && !_isListeningPaused.value
                         if (!micHoldingSession && _isWakeWordEnabled.value) {
                             wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
@@ -937,7 +937,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                 val conversationCtx = buildConversationContextForBrain()
                 val sharedTaskCtx = buildSharedTaskSummaryForBrain()
 
-                val parsed = withTimeout(20_000L) {
+                val parsed = withTimeout(16_000L) {
                     geminiClient.interpretCommand(
                         prompt = trimmed,
                         apiKey = apiKey,
@@ -1038,7 +1038,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                 val conversationCtx = buildConversationContextForBrain()
                 val sharedTaskCtx = buildSharedTaskSummaryForBrain()
 
-                val parsed = withTimeout(20_000L) {
+                val parsed = withTimeout(16_000L) {
                     geminiClient.interpretAudioCommand(
                         audioWavBytes = audioWavBytes,
                         apiKey = apiKey,

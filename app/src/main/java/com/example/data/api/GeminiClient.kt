@@ -38,6 +38,12 @@ sealed class ConnectionTestResult {
 class GeminiClient {
 
     private val client = SharedHttpClient.instance
+    private val websiteClient by lazy {
+        SharedHttpClient.instance.newBuilder()
+            .readTimeout(28, java.util.concurrent.TimeUnit.SECONDS)
+            .writeTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
 
     companion object {
         val AVAILABLE_MODELS = listOf(
@@ -57,6 +63,8 @@ class GeminiClient {
         private val discoveredModelsCache = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
         private val verifiedModelByKey = java.util.concurrent.ConcurrentHashMap<String, String>()
         private val modelCooldownUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        private val modelsWithoutThinkingConfig = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        private val modelsWithoutJsonMimeType = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
         /**
          * Parses Google's `/v1beta/models` response JSON and returns sorted `generateContent`-capable
@@ -167,13 +175,17 @@ class GeminiClient {
     private fun executeGenerateRequest(
         model: String,
         cleanKey: String,
+        httpClient: okhttp3.OkHttpClient = client,
         payloadBuilder: (includeThinking: Boolean) -> JSONObject
     ): Triple<Int, String, Long?> {
         val cleanModel = model.trim().removePrefix("models/")
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent"
+        val skipThinking = modelsWithoutThinkingConfig.contains(cleanModel)
+        val skipMimeType = modelsWithoutJsonMimeType.contains(cleanModel)
+
         fun send(includeThinking: Boolean, stripJsonMimeType: Boolean = false): Triple<Int, String, Long?> {
-            val payload = payloadBuilder(includeThinking)
-            if (stripJsonMimeType) {
+            val payload = payloadBuilder(includeThinking && !skipThinking)
+            if (stripJsonMimeType || skipMimeType) {
                 payload.optJSONObject("generationConfig")?.remove("responseMimeType")
             }
             val body = payload.toString().toRequestBody("application/json".toMediaType())
@@ -183,31 +195,43 @@ class GeminiClient {
                 .addHeader("Content-Type", "application/json")
                 .post(body)
                 .build()
-            return client.newCall(request).execute().use { response ->
+            return httpClient.newCall(request).execute().use { response ->
                 val retryAfterSec = response.header("Retry-After")?.toLongOrNull()
                 Triple(response.code, response.body?.string() ?: "", retryAfterSec)
             }
         }
 
-        var first = send(includeThinking = true, stripJsonMimeType = false)
+        var first = send(includeThinking = !skipThinking, stripJsonMimeType = skipMimeType)
         // Auto-retry without thinkingConfig or strict responseMimeType if a model rejects either (HTTP 400)
+        // and remember the capability so subsequent turns never pay the extra HTTP 400 round-trip.
         if (first.first == 400) {
             val err = parseErrorMessage(first.second)
             if (!err.contains("API key", ignoreCase = true)) {
-                val second = send(includeThinking = false, stripJsonMimeType = false)
-                if (second.first in 200..299 || second.first != 400) {
-                    return second
+                if (!skipThinking) {
+                    val second = send(includeThinking = false, stripJsonMimeType = skipMimeType)
+                    if (second.first in 200..299 || second.first != 400) {
+                        if (second.first in 200..299) {
+                            modelsWithoutThinkingConfig.add(cleanModel)
+                        }
+                        return second
+                    }
                 }
-                val third = send(includeThinking = false, stripJsonMimeType = true)
-                if (third.first in 200..299 || third.first != 400) {
-                    return third
+                if (!skipMimeType) {
+                    val third = send(includeThinking = false, stripJsonMimeType = true)
+                    if (third.first in 200..299 || third.first != 400) {
+                        if (third.first in 200..299) {
+                            modelsWithoutThinkingConfig.add(cleanModel)
+                            modelsWithoutJsonMimeType.add(cleanModel)
+                        }
+                        return third
+                    }
                 }
             }
         }
         // Single fast retry on transient 409 Conflict / 503 Unavailable
         if (first.first == 409 || first.first == 503) {
-            try { Thread.sleep(400L) } catch (_: InterruptedException) {}
-            first = send(includeThinking = true, stripJsonMimeType = false)
+            try { Thread.sleep(150L) } catch (_: InterruptedException) {}
+            first = send(includeThinking = !skipThinking, stripJsonMimeType = skipMimeType)
         }
         return first
     }
@@ -472,7 +496,8 @@ class GeminiClient {
                     }
 
                     val (code, rawBody, retryAfterSec) = com.example.core.NetworkRetryHelper.withExponentialBackoff(
-                        maxAttempts = 2
+                        maxAttempts = 2,
+                        initialDelayMs = 150L
                     ) {
                         executeGenerateRequest(model, cleanKey) { includeThinking ->
                             JSONObject().apply {
@@ -484,7 +509,7 @@ class GeminiClient {
                                 })
                                 put("generationConfig", JSONObject().apply {
                                     put("temperature", 0.3)
-                                    put("maxOutputTokens", 1024)
+                                    put("maxOutputTokens", 384)
                                     put("responseMimeType", "application/json")
                                     if (includeThinking) {
                                         buildThinkingConfig(model)?.let { put("thinkingConfig", it) }
@@ -673,7 +698,8 @@ class GeminiClient {
                 }
 
                 val (code, rawBody, retryAfterSec) = com.example.core.NetworkRetryHelper.withExponentialBackoff(
-                    maxAttempts = 2
+                    maxAttempts = 2,
+                    initialDelayMs = 150L
                 ) {
                     executeGenerateRequest(model, cleanKey) { includeThinking ->
                         JSONObject().apply {
@@ -685,7 +711,7 @@ class GeminiClient {
                             })
                             put("generationConfig", JSONObject().apply {
                                 put("temperature", 0.3)
-                                put("maxOutputTokens", 1024)
+                                put("maxOutputTokens", 384)
                                 put("responseMimeType", "application/json")
                                 if (includeThinking) {
                                     buildThinkingConfig(model)?.let { put("thinkingConfig", it) }
@@ -1138,6 +1164,18 @@ class GeminiClient {
             )
         }
 
+        // Quick Settings panel (must run BEFORE generic lower.contains("setting") rule)
+        if (lower in listOf("quick settings", "control center", "open quick settings")) {
+            return ParsedCommand(
+                spokenResponse = "Quick settings khol rahi hoon.",
+                actionType = "ACCESSIBILITY",
+                target = "quick_settings",
+                rawPrompt = rawPrompt,
+                intent = "accessibility_quick_settings",
+                riskLevel = "MEDIUM"
+            )
+        }
+
         // Device Settings Intents (works with or without the word "setting", NEVER claims toggled)
         val settingsMap = listOf(
             listOf("wifi", "wi-fi") to ("wifi" to "Wi-Fi"),
@@ -1224,6 +1262,26 @@ class GeminiClient {
                 riskLevel = "MEDIUM"
             )
         }
+        if (lower in listOf("recents", "recent apps", "open recents", "app switcher")) {
+            return ParsedCommand(
+                spokenResponse = "Recent apps khol rahi hoon.",
+                actionType = "ACCESSIBILITY",
+                target = "recents",
+                rawPrompt = rawPrompt,
+                intent = "accessibility_recents",
+                riskLevel = "MEDIUM"
+            )
+        }
+        if (lower in listOf("notifications", "open notifications", "show notifications", "notification panel")) {
+            return ParsedCommand(
+                spokenResponse = "Notifications panel khol rahi hoon.",
+                actionType = "ACCESSIBILITY",
+                target = "notifications",
+                rawPrompt = rawPrompt,
+                intent = "accessibility_notifications",
+                riskLevel = "MEDIUM"
+            )
+        }
         if (lower in listOf("lock screen", "phone lock karo", "lock phone")) {
             return ParsedCommand(
                 spokenResponse = "Screen lock karne ke liye confirmation chahiye.",
@@ -1301,6 +1359,24 @@ class GeminiClient {
                 target = "down",
                 rawPrompt = rawPrompt,
                 intent = "volume_down"
+            )
+        }
+        if (lower in listOf("mute", "mute volume", "sound mute", "silent karo", "awaaz band karo")) {
+            return ParsedCommand(
+                spokenResponse = "Volume mute kar rahi hoon.",
+                actionType = "VOLUME",
+                target = "mute",
+                rawPrompt = rawPrompt,
+                intent = "volume_mute"
+            )
+        }
+        if (lower in listOf("volume full", "full volume", "max volume", "sound full", "awaaz full karo")) {
+            return ParsedCommand(
+                spokenResponse = "Volume full kar rahi hoon.",
+                actionType = "VOLUME",
+                target = "max",
+                rawPrompt = rawPrompt,
+                intent = "volume_max"
             )
         }
 
@@ -1434,7 +1510,7 @@ class GeminiClient {
             if (cooldownUntil > System.currentTimeMillis() && queue.isNotEmpty()) continue
 
             try {
-                val (code, rawBody, retryAfterSec) = executeGenerateRequest(model, cleanKey) { includeThinking ->
+                val (code, rawBody, retryAfterSec) = executeGenerateRequest(model, cleanKey, httpClient = websiteClient) { includeThinking ->
                     JSONObject().apply {
                         put("contents", JSONArray().apply {
                             put(JSONObject().apply {

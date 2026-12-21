@@ -1314,7 +1314,7 @@ private fun BossVoiceGuardDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Apni awaaz (Boss / Priyanshu) record karke save karein. Jab bhi koi doosra insaan bolega, MYRAA turant alert cue bajayegi aur voice warning degi.",
+                    text = "Apni awaaz (Boss / Owner) record karke save karein. Jab bhi koi doosra insaan bolega, MYRAA turant alert cue bajayegi aur voice warning degi.",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant
                 )

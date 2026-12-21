@@ -307,7 +307,7 @@ fun WebsiteBuilderScreen(
                             "Modern Portfolio" to "Personal developer portfolio with projects & contact card",
                             "Cafe Menu" to "Stylish cafe & bakery website with menu pricing cards",
                             "Fitness Club" to "Fitness studio landing page with membership plans",
-                            "Priyanshu Page" to "Cute aesthetic romantic memory & photo timeline webpage for Priyanshu"
+                            "Music Studio" to "Modern music studio landing page with audio showcase & booking cards"
                         ).forEach { (chipLabel, chipPrompt) ->
                             AssistChip(
                                 onClick = { promptText = chipPrompt },

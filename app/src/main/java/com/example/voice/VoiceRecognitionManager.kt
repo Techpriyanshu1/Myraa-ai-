@@ -72,16 +72,16 @@ class VoiceRecognitionManager(
         private const val SAMPLE_RATE_HZ = 16000
         private const val CHANNELS = 1
         private const val BITS_PER_SAMPLE = 16
-        private const val CHUNK_SHORTS = 800 // 50ms per chunk at 16kHz for snappy VAD
-        private const val PRE_ROLL_CHUNKS = 7 // ~350ms pre-roll so first syllable is never clipped
-        private const val WARMUP_CHUNKS = 4 // ~200ms ambient noise-floor calibration
-        private const val ZERO_MIC_FALLBACK_CHUNKS = 24 // ~1.2s dead digital-zero detector
-        private const val SILENCE_END_MS = 450L
-        private const val MIN_SPEECH_MS = 220L
+        private const val CHUNK_SHORTS = 512 // 32ms per chunk at 16kHz for ultra-snappy VAD
+        private const val PRE_ROLL_CHUNKS = 9 // ~288ms pre-roll so first syllable is never clipped
+        private const val WARMUP_CHUNKS = 3 // ~96ms ambient noise-floor calibration
+        private const val ZERO_MIC_FALLBACK_CHUNKS = 36 // ~1.15s dead digital-zero detector
+        private const val SILENCE_END_MS = 320L
+        private const val MIN_SPEECH_MS = 180L
         private const val MAX_UTTERANCE_MS = 12000L
         private const val IDLE_WINDOW_MS = 20000L
         private const val MIN_FORCED_BYTES = 4800 // ~150ms
-        private const val TAIL_SILENCE_KEEP_BYTES = 800 * 2 // ~50ms tail
+        private const val TAIL_SILENCE_KEEP_BYTES = 512 * 2 // ~32ms tail
 
         /**
          * Computes dynamic speech-start and speech-continue RMS thresholds from ambient room noise.

@@ -25,16 +25,17 @@ object SharedHttpClient {
 
     val instance: OkHttpClient by lazy {
         val dispatcher = Dispatcher().apply {
-            maxRequests = 24
-            maxRequestsPerHost = 12
+            maxRequests = 32
+            maxRequestsPerHost = 16
         }
         OkHttpClient.Builder()
             .dispatcher(dispatcher)
             .dns(ipv4FirstDns)
-            .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(28, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
+            .pingInterval(30, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }

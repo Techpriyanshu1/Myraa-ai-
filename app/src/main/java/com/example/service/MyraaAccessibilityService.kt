@@ -64,7 +64,7 @@ class MyraaAccessibilityService : AccessibilityService() {
         val path = Path().apply {
             moveTo(x, y)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0, 28)
+        val stroke = GestureDescription.StrokeDescription(path, 0, 12)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         return dispatchGesture(gesture, object : GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
@@ -84,7 +84,7 @@ class MyraaAccessibilityService : AccessibilityService() {
         startY: Float,
         endX: Float,
         endY: Float,
-        durationMs: Long = 260L,
+        durationMs: Long = 110L,
         onComplete: () -> Unit = {}
     ): Boolean {
         val path = Path().apply {
@@ -115,7 +115,7 @@ class MyraaAccessibilityService : AccessibilityService() {
         val startY = if (forward) h * 0.78f else h * 0.25f
         val endY = if (forward) h * 0.22f else h * 0.78f
 
-        val swiped = dispatchSwipe(cx, startY, cx, endY, durationMs = 130L)
+        val swiped = dispatchSwipe(cx, startY, cx, endY, durationMs = 90L)
         if (swiped) return true
         return scroll(forward)
     }
@@ -155,7 +155,7 @@ class MyraaAccessibilityService : AccessibilityService() {
         screenHeight: Float,
         out: MutableList<ScreenUiElement>
     ) {
-        if (node == null) return
+        if (node == null || !node.isVisibleToUser) return
         val label = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
         if (label.isNotBlank() && (label.contains(query, ignoreCase = true) || query.contains(label, ignoreCase = true))) {
             val nodeBounds = Rect()
@@ -273,7 +273,7 @@ class MyraaAccessibilityService : AccessibilityService() {
     }
 
     private fun collectNodes(node: AccessibilityNodeInfo?, list: MutableList<ScreenUiElement>) {
-        if (node == null) return
+        if (node == null || !node.isVisibleToUser) return
         val text = node.text?.toString() ?: node.contentDescription?.toString() ?: ""
         val bounds = Rect()
         node.getBoundsInScreen(bounds)

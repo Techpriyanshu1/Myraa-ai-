@@ -146,7 +146,7 @@ fun MemoryCoreScreen(
                     ) {
                         Icon(
                             imageVector = if (showPrivateDetails) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                            contentDescription = if (showPrivateDetails) "Hide Private Details" else "Reveal Private Details",
+                            contentDescription = if (showPrivateDetails) "Hide Saved Notes" else "Show Saved Notes",
                             tint = CyanPrimary
                         )
                     }
@@ -165,7 +165,7 @@ fun MemoryCoreScreen(
         ) {
             item {
                 Spacer(modifier = Modifier.height(4.dp))
-                // Immutable Permanent Core Memory Card (Locked, Non-Deletable, Unbypassable)
+                // Permanently Sealed Core Memory Card (Locked, Non-Deletable, Cannot Be Unhidden)
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -194,18 +194,14 @@ fun MemoryCoreScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Favorite,
-                                        contentDescription = "Permanent Core Memory",
+                                        contentDescription = "Protected Core Memory",
                                         tint = AuroraPink,
                                         modifier = Modifier.size(18.dp)
                                     )
                                 }
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Text(
-                                    text = if (showPrivateDetails) {
-                                        MemoryCoreManager.PERMANENT_MEMORY_LABEL
-                                    } else {
-                                        "Protected Core Identity"
-                                    },
+                                    text = "Protected Core Identity",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.ExtraBold,
                                     color = TextPrimary
@@ -221,13 +217,13 @@ fun MemoryCoreScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Lock,
-                                    contentDescription = "Locked",
+                                    contentDescription = "Permanently Sealed",
                                     tint = AuroraPink,
                                     modifier = Modifier.size(12.dp)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = if (showPrivateDetails) "PERMANENT • LOCKED" else "HIDDEN • LOCKED",
+                                    text = "SEALED • LOCKED",
                                     color = AuroraPink,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.ExtraBold
@@ -238,11 +234,7 @@ fun MemoryCoreScreen(
                         Spacer(modifier = Modifier.height(10.dp))
 
                         Text(
-                            text = if (showPrivateDetails) {
-                                MemoryCoreManager.PERMANENT_MEMORY_CONTENT
-                            } else {
-                                "•••••••••• •••••••••• ••••••••••\nPersonal relationship details are hidden for privacy while staying active in AI reasoning."
-                            },
+                            text = "•••••••••• •••••••••• ••••••••••\nSecret relationship memory is permanently sealed and cannot be unhidden by any user.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextPrimary,
                             fontWeight = FontWeight.Medium
@@ -251,11 +243,7 @@ fun MemoryCoreScreen(
                         Spacer(modifier = Modifier.height(8.dp))
 
                         Text(
-                            text = if (showPrivateDetails) {
-                                "Core identity memory — always active in every MYRAA AI conversation and cannot be deleted or bypassed."
-                            } else {
-                                "Tap the eye icon at the top right if you wish to temporarily reveal stored personal details."
-                            },
+                            text = "Private core bond remains encrypted inside the AI backend. The eye icon only controls your custom saved notes below.",
                             style = MaterialTheme.typography.labelSmall,
                             color = TextSecondary,
                             fontSize = 11.sp

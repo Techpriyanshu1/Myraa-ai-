@@ -13,7 +13,7 @@ object NetworkRetryHelper {
 
     suspend fun <T> withExponentialBackoff(
         maxAttempts: Int = 3,
-        initialDelayMs: Long = 400L,
+        initialDelayMs: Long = 180L,
         factor: Double = 2.0,
         shouldRetryException: (Throwable) -> Boolean = {
             it is IOException || it is SocketTimeoutException

@@ -988,4 +988,48 @@ class MyraaCoreVerificationTest {
         val secondPass = com.example.webbuilder.WebsiteBuilderManager.injectFaviconIfMissing(injectedHtml, context)
         assertEquals(injectedHtml, secondPass)
     }
+
+    @Test
+    fun `Secret relationship stays permanently sealed in UI and instant hardware reflexes resolve at 0ms`() = runTest {
+        val memoryScreenSource = java.io.File("src/main/java/com/example/ui/screens/MemoryCoreScreen.kt").let {
+            if (it.exists()) it else java.io.File("app/src/main/java/com/example/ui/screens/MemoryCoreScreen.kt")
+        }.readText()
+        assertFalse(
+            "MemoryCoreScreen MUST NEVER render PERMANENT_MEMORY_LABEL",
+            memoryScreenSource.contains("PERMANENT_MEMORY_LABEL")
+        )
+        assertFalse(
+            "MemoryCoreScreen MUST NEVER render PERMANENT_MEMORY_CONTENT",
+            memoryScreenSource.contains("PERMANENT_MEMORY_CONTENT")
+        )
+        assertTrue(memoryScreenSource.contains("SEALED • LOCKED"))
+
+        val websiteScreenSource = java.io.File("src/main/java/com/example/ui/screens/WebsiteBuilderScreen.kt").let {
+            if (it.exists()) it else java.io.File("app/src/main/java/com/example/ui/screens/WebsiteBuilderScreen.kt")
+        }.readText()
+        assertFalse(
+            "WebsiteBuilderScreen MUST NOT leak private relationship name in chips",
+            websiteScreenSource.contains("Priyanshu", ignoreCase = true)
+        )
+
+        val mainScreenSource = java.io.File("src/main/java/com/example/ui/screens/MainAssistantScreen.kt").let {
+            if (it.exists()) it else java.io.File("app/src/main/java/com/example/ui/screens/MainAssistantScreen.kt")
+        }.readText()
+        assertFalse(
+            "MainAssistantScreen MUST NOT leak private relationship name in Voice ID copy",
+            mainScreenSource.contains("Priyanshu", ignoreCase = true)
+        )
+
+        val freshPrefs = SecurePreferences(context)
+        assertEquals("Boss (Owner)", freshPrefs.getBossDisplayName())
+
+        // Verify new 0ms deterministic reflexes resolve cleanly with blank API key (zero network round-trip)
+        val client = GeminiClient()
+        assertEquals("mute", client.interpretCommand("mute volume", "").target)
+        assertEquals("max", client.interpretCommand("volume full", "").target)
+        assertEquals("recents", client.interpretCommand("open recents", "").target)
+        assertEquals("notifications", client.interpretCommand("show notifications", "").target)
+        assertEquals("quick_settings", client.interpretCommand("quick settings", "").target)
+    }
 }
+

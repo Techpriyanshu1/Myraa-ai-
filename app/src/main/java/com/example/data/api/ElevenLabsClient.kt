@@ -65,10 +65,10 @@ sealed class VoiceTestResult {
 class ElevenLabsClient(private val context: Context) {
 
     private val client = SharedHttpClient.instance.newBuilder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(35, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(24, TimeUnit.SECONDS)
         .build()
 
     private val securePrefs by lazy { SecurePreferences(context.applicationContext) }
@@ -90,6 +90,8 @@ class ElevenLabsClient(private val context: Context) {
     private var activeSpeechJob: Job? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var activeMediaTimeoutRunnable: Runnable? = null
 
     private val speechGenerationId = AtomicLong(0L)
 
@@ -289,6 +291,8 @@ class ElevenLabsClient(private val context: Context) {
         if (loadCachedGeminiPcm(clean, modelId, voiceName) != null) return
 
         clientScope.launch {
+            // Never stall live user speech behind a background prewarm request
+            if (ttsSynthesisMutex.isLocked) return@launch
             val result = streamGeminiTtsForChunk(
                 chunkText = clean,
                 geminiApiKey = key,
@@ -801,7 +805,7 @@ class ElevenLabsClient(private val context: Context) {
         val url = GeminiTtsParser.buildStreamEndpointUrl(cleanModel)
 
         val maxAttempts = 3 // Initial + up to 2 exponential-backoff retries ONLY for 429 / 5xx / transient IO
-        var backoffMs = 650L
+        var backoffMs = 250L
         var lastCode: Int? = null
         var lastErrorMsg = "Unknown TTS error"
         var lastIsPermanent = false
@@ -849,7 +853,7 @@ class ElevenLabsClient(private val context: Context) {
                     AudioFormat.ENCODING_PCM_16BIT
                 )
                 if (minBuf <= 0) return null
-                val streamBufSize = maxOf(minBuf * 2, 16384)
+                val streamBufSize = maxOf(minBuf, 4096)
                 val built = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
@@ -943,21 +947,25 @@ class ElevenLabsClient(private val context: Context) {
                                 if (dataPart == "[DONE]") break
                                 if (dataPart.isNotEmpty()) {
                                     eventDataBuffer.append(dataPart)
-                                    val candidateJson = eventDataBuffer.toString()
-                                    val isCompleteJson = try {
-                                        if (candidateJson.startsWith("[")) {
-                                            org.json.JSONArray(candidateJson)
+                                    val candidateJson = eventDataBuffer.toString().trimEnd()
+                                    if (candidateJson.endsWith("}") || candidateJson.endsWith("]")) {
+                                        val extracted = GeminiTtsParser.extractAudioChunksFromJson(candidateJson)
+                                        if (extracted.isNotEmpty()) {
+                                            extracted.forEach { pushDecodedChunk(it) }
+                                            eventDataBuffer.clear()
                                         } else {
-                                            org.json.JSONObject(candidateJson)
+                                            val isCompleteJson = try {
+                                                if (candidateJson.startsWith("[")) {
+                                                    org.json.JSONArray(candidateJson)
+                                                } else {
+                                                    org.json.JSONObject(candidateJson)
+                                                }
+                                                true
+                                            } catch (_: Exception) {
+                                                false
+                                            }
+                                            if (isCompleteJson) eventDataBuffer.clear()
                                         }
-                                        true
-                                    } catch (_: Exception) {
-                                        false
-                                    }
-                                    if (isCompleteJson) {
-                                        GeminiTtsParser.extractAudioChunksFromJson(candidateJson)
-                                            .forEach { pushDecodedChunk(it) }
-                                        eventDataBuffer.clear()
                                     }
                                 }
                             } else if (sawSseEvent && trimmedLine.isBlank()) {
@@ -987,14 +995,14 @@ class ElevenLabsClient(private val context: Context) {
 
                 if (httpCode in 200..299) {
                     if (chunkCounter > 0 && aggregatedPcm.size() > 0) {
-                        // Drain remaining AudioTrack playback duration cleanly with interruptibility
+                        // Drain remaining AudioTrack playback duration crisply without dead tail air
                         if (playAudioLive && streamTrack != null && genId == speechGenerationId.get()) {
                             val totalAudioMs = ((totalBytesWritten * 1000L) / (trackSampleRate * 2L) / safeSpeed).toLong()
                             val elapsed = System.currentTimeMillis() - playbackStartMs
                             val remaining = (totalAudioMs - elapsed).coerceAtLeast(0L)
                             var waited = 0L
-                            while (waited < remaining + 120L && genId == speechGenerationId.get()) {
-                                val step = minOf(45L, (remaining + 120L) - waited)
+                            while (waited < remaining + 20L && genId == speechGenerationId.get()) {
+                                val step = minOf(16L, (remaining + 20L) - waited)
                                 delay(step)
                                 waited += step
                             }
@@ -1112,7 +1120,7 @@ class ElevenLabsClient(private val context: Context) {
             )
             if (minBuf <= 0) return@withContext
 
-            val streamBufSize = maxOf(minBuf * 2, 16384)
+            val streamBufSize = maxOf(minBuf, 4096)
             track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -1159,8 +1167,8 @@ class ElevenLabsClient(private val context: Context) {
                 val elapsed = System.currentTimeMillis() - startedAt
                 val remaining = (totalAudioMs - elapsed).coerceAtLeast(0L)
                 var waited = 0L
-                while (waited < remaining + 120L && genId == speechGenerationId.get()) {
-                    val step = minOf(45L, (remaining + 120L) - waited)
+                while (waited < remaining + 20L && genId == speechGenerationId.get()) {
+                    val step = minOf(16L, (remaining + 20L) - waited)
                     delay(step)
                     waited += step
                 }
@@ -1363,7 +1371,9 @@ class ElevenLabsClient(private val context: Context) {
 
         val hash = cacheHash("gemini|$modelId|$voiceName|${text.lowercase()}")
         val outFile = File(ttsDiskCacheDir, "${hash}_${sampleRate}.pcm")
-        saveBytesToDiskCache(outFile, pcmBytes)
+        clientScope.launch {
+            saveBytesToDiskCache(outFile, pcmBytes)
+        }
     }
 
     private fun saveBytesToDiskCache(target: File, data: ByteArray) {
@@ -1492,7 +1502,10 @@ class ElevenLabsClient(private val context: Context) {
 
                     val duration = try { preparedMp.duration } catch (_: Exception) { 0 }
                     val timeout = if (duration > 0) (duration / safeSpeed).toLong() + 1500L else 12000L
-                    mainHandler.postDelayed({ safeFinish() }, timeout)
+                    activeMediaTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val timeoutTask = Runnable { safeFinish() }
+                    activeMediaTimeoutRunnable = timeoutTask
+                    mainHandler.postDelayed(timeoutTask, timeout)
                 }
                 mp.setOnCompletionListener { completedMp ->
                     isMediaPlayerPrepared = false
@@ -1555,7 +1568,8 @@ class ElevenLabsClient(private val context: Context) {
         } catch (_: Exception) {}
         activeNetworkCall = null
         _speechAmplitude.value = 0f
-        mainHandler.removeCallbacksAndMessages(null)
+        activeMediaTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        activeMediaTimeoutRunnable = null
         releaseMediaPlayerOnly()
         try {
             activeAudioTrack?.let {

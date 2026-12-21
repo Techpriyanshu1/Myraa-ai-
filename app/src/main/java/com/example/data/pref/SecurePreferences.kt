@@ -322,11 +322,11 @@ class SecurePreferences(private val context: Context) {
     }
 
     fun getBossDisplayName(): String {
-        return prefs.getString("boss_display_name", "Boss (Priyanshu)") ?: "Boss (Priyanshu)"
+        return prefs.getString("boss_display_name", "Boss (Owner)") ?: "Boss (Owner)"
     }
 
     fun setBossDisplayName(name: String) {
-        val clean = name.trim().ifBlank { "Boss (Priyanshu)" }
+        val clean = name.trim().ifBlank { "Boss (Owner)" }
         prefs.edit().putString("boss_display_name", clean).apply()
     }
 

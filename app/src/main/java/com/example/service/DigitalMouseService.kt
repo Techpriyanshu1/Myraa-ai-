@@ -170,14 +170,13 @@ class DigitalMouseService : Service() {
 
     fun animateClick(targetX: Float, targetY: Float, onFinished: () -> Unit = {}) {
         mainHandler.post {
-            val params = mouseParams
-            val overlay = mouseOverlayView
-            if (params == null || overlay == null) {
-                MyraaAccessibilityService.instance?.dispatchClickAt(targetX, targetY) {
-                    onFinished()
-                } ?: onFinished()
-                return@post
-            }
+            // Fire physical click IMMEDIATELY (0ms animation wait) while sliding cursor & ripple in parallel
+            MyraaAccessibilityService.instance?.dispatchClickAt(targetX, targetY) {
+                onFinished()
+            } ?: onFinished()
+
+            val params = mouseParams ?: return@post
+            val overlay = mouseOverlayView ?: return@post
 
             val (offsetX, offsetY) = computeWindowOriginOffset(overlay, params)
             val destParamX = targetX - DigitalMouseView.TIP_OFFSET_PX - offsetX
@@ -185,8 +184,13 @@ class DigitalMouseService : Service() {
             val currentX = params.x.toFloat()
             val currentY = params.y.toFloat()
 
-            val animator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 35L
+            overlay.triggerRipple()
+            if (kotlin.math.abs(currentX - destParamX) < 3f && kotlin.math.abs(currentY - destParamY) < 3f) {
+                return@post
+            }
+
+            ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 28L
                 addUpdateListener { va ->
                     val progress = va.animatedFraction
                     params.x = (currentX + (destParamX - currentX) * progress).toInt()
@@ -195,47 +199,29 @@ class DigitalMouseService : Service() {
                         windowManager?.updateViewLayout(overlay, params)
                     } catch (_: Exception) {}
                 }
+                start()
             }
-
-            animator.addListener(object : android.animation.AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: android.animation.Animator) {
-                    params.x = destParamX.toInt()
-                    params.y = destParamY.toInt()
-                    try {
-                        windowManager?.updateViewLayout(overlay, params)
-                    } catch (_: Exception) {}
-                    overlay.triggerRipple()
-                    MyraaAccessibilityService.instance?.dispatchClickAt(targetX, targetY) {
-                        onFinished()
-                    } ?: onFinished()
-                }
-            })
-            animator.start()
         }
     }
 
     fun animateTyping(text: String, onFinished: () -> Unit = {}) {
         mainHandler.post {
             MyraaAccessibilityService.instance?.typeTextIntoFocused(text)
-            val overlay = keyboardOverlayView
-            val labelView = keyboardTextView
-            if (overlay == null || labelView == null) {
-                onFinished()
-                return@post
-            }
+            onFinished()
+            val overlay = keyboardOverlayView ?: return@post
+            val labelView = keyboardTextView ?: return@post
 
             overlay.visibility = View.VISIBLE
             labelView.text = "AI Typing: \"$text\""
             mainHandler.postDelayed({
                 overlay.visibility = View.GONE
-                onFinished()
-            }, 120L)
+            }, 140L)
         }
     }
 
     fun animateSwipe(startX: Float, startY: Float, endX: Float, endY: Float, onFinished: () -> Unit = {}) {
         mainHandler.post {
-            MyraaAccessibilityService.instance?.dispatchSwipe(startX, startY, endX, endY, durationMs = 115L) {
+            MyraaAccessibilityService.instance?.dispatchSwipe(startX, startY, endX, endY, durationMs = 85L) {
                 onFinished()
             } ?: onFinished()
 
@@ -254,7 +240,7 @@ class DigitalMouseService : Service() {
             } catch (_: Exception) {}
 
             ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 75L
+                duration = 60L
                 addUpdateListener { va ->
                     val progress = va.animatedFraction
                     params.x = (startParamX + (endParamX - startParamX) * progress).toInt()
