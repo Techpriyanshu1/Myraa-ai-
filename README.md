@@ -6,8 +6,8 @@ MYRAA AI is a native Android (Kotlin + Jetpack Compose + Material 3) voice-contr
 
 ## Direct APK Download (No Git Tag Required)
 
-- **Ready-to-Install Debug APK in Repo:** Download [`apk/MYRAA-AI-debug.apk`](apk/MYRAA-AI-debug.apk) directly from GitHub (`View raw` / `Download`)—no release tags required.
-- **GitHub Actions Build Artifact:** Every push to `main`/`master` also builds and uploads `myraa-ai-debug-apk` under the **Actions** tab without creating any Git tags.
+- **MYRAA 2.0 (View raw / Download):** Download [`apk/myraa-2.0.apk`](apk/myraa-2.0.apk) directly from GitHub (`View raw` / `Download`)—no release tags required.
+- **GitHub Actions Build Artifact:** Every push to `main`/`master` also builds and uploads `myraa-2.0-apk` under the **Actions** tab without creating any Git tags.
 
 ---
 

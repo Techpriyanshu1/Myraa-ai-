@@ -139,7 +139,7 @@ fun DualAssistantStage(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(265.dp)
-                            .clickable(enabled = companionState == CompanionState.LISTENING) {
+                            .clickable(enabled = companionState == CompanionState.LISTENING || companionState == CompanionState.TALKING) {
                                 onAvatarTapFinishSpeech()
                             }
                     )
@@ -152,7 +152,7 @@ fun DualAssistantStage(
                             speechAmplitude = speechAmplitude,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable(enabled = companionState == CompanionState.LISTENING) {
+                                .clickable(enabled = companionState == CompanionState.LISTENING || companionState == CompanionState.TALKING) {
                                     onAvatarTapFinishSpeech()
                                 }
                                 .testTag("video_avatar_player")
@@ -162,7 +162,7 @@ fun DualAssistantStage(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(240.dp)
-                                .clickable(enabled = companionState == CompanionState.LISTENING) {
+                                .clickable(enabled = companionState == CompanionState.LISTENING || companionState == CompanionState.TALKING) {
                                     onAvatarTapFinishSpeech()
                                 },
                             contentAlignment = Alignment.Center

@@ -29,6 +29,10 @@ import com.example.service.MyraaAccessibilityService
 import com.example.service.MyraaOverlayService
 import com.example.service.RealScreenCaptureService
 import com.example.ui.components.PendingConfirmationAction
+import com.example.vision.BodyMotionAnalyzer
+import com.example.vision.CameraVisionEngine
+import com.example.vision.VisionReactionEvent
+import com.example.vision.VisionSnapshotState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -85,6 +89,9 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         }
     )
 
+    val visionEngine: CameraVisionEngine = CameraVisionEngine(appContext)
+    val visionState: StateFlow<VisionSnapshotState> = visionEngine.visionState
+
     val companionState: StateFlow<CompanionState> = voiceManager.companionState
     val rmsLevel: StateFlow<Float> = voiceManager.rmsLevel
     val liveVoiceStatus: StateFlow<String> = voiceManager.lastRecognizedText
@@ -110,8 +117,17 @@ class MyraaSessionCoordinator private constructor(context: Context) {
     private val _isTtsMuted = MutableStateFlow(prefs.isTtsMuted())
     val isTtsMuted: StateFlow<Boolean> = _isTtsMuted.asStateFlow()
 
-    private val _isWakeWordEnabled = MutableStateFlow(prefs.isWakeWordEnabled())
+    private val _isWakeWordEnabled = MutableStateFlow(false) // Strict user-controlled: NEVER auto-runs on launch
     val isWakeWordEnabled: StateFlow<Boolean> = _isWakeWordEnabled.asStateFlow()
+
+    private val _isVisionEnabled = MutableStateFlow(false)
+    val isVisionEnabled: StateFlow<Boolean> = _isVisionEnabled.asStateFlow()
+
+    private val _isVisionAutoReactionEnabled = MutableStateFlow(prefs.isVisionAutoReactionEnabled())
+    val isVisionAutoReactionEnabled: StateFlow<Boolean> = _isVisionAutoReactionEnabled.asStateFlow()
+
+    private val _visionReactionBanner = MutableStateFlow<String?>(null)
+    val visionReactionBanner: StateFlow<String?> = _visionReactionBanner.asStateFlow()
 
     private val _isSessionActive = MutableStateFlow(false)
     val isSessionActive: StateFlow<Boolean> = _isSessionActive.asStateFlow()
@@ -183,6 +199,12 @@ class MyraaSessionCoordinator private constructor(context: Context) {
 
     private var activeSpeakJob: Job? = null
     private var bannerClearJob: Job? = null
+    private var watchdogJob: Job? = null
+    private var visionReactionCollectorJob: Job? = null
+    private var lastAutoReactionAtMs: Long = 0L
+
+    @Volatile
+    private var isMicArmedByUser: Boolean = false
 
     @Volatile
     private var isProcessingCommand = false
@@ -238,7 +260,151 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         refreshVoiceProviderState()
         refreshVoiceGuardState()
         fleetManager.refreshFleetStatus(clearErrors = true)
-        syncWakeWordStandbyState()
+        startVisionReactionCollectorIfNeeded()
+        // Never auto-start the mic on cold launch — only honor standby if user explicitly armed it
+        if (isMicArmedByUser) {
+            startBackgroundWatchdogIfNeeded()
+            syncWakeWordStandbyState()
+        } else {
+            wakeWordManager.stopStandby()
+        }
+    }
+
+    private fun startVisionReactionCollectorIfNeeded() {
+        if (visionReactionCollectorJob?.isActive == true) return
+        visionReactionCollectorJob = coordinatorScope.launch {
+            visionEngine.reactionEvents.collect { event ->
+                handleVisionReactionEvent(event)
+            }
+        }
+    }
+
+    private fun handleVisionReactionEvent(event: VisionReactionEvent) {
+        if (!_isVisionEnabled.value || !_isVisionAutoReactionEnabled.value) return
+        if (isProcessingCommand || _isEnrollingBossVoice.value) return
+        val now = System.currentTimeMillis()
+        if (now - lastAutoReactionAtMs < 8_000L) return
+        if (companionState.value == CompanionState.TALKING || companionState.value == CompanionState.THINKING) return
+
+        lastAutoReactionAtMs = now
+        val persona = _activeAssistant.value
+        val badgeText = "${event.gesture.badgeEmoji} ${event.gesture.displayLabel} (${event.framing.displayLabel})"
+        showModeBanner(badgeText)
+        _visionReactionBanner.value = badgeText
+
+        coordinatorScope.launch {
+            val apiKey = prefs.getGeminiApiKey()
+            val reactionText = if (apiKey.isNotBlank()) {
+                geminiClient.generateVisionReaction(
+                    apiKey = apiKey,
+                    preferredModel = prefs.getSelectedGeminiModel(),
+                    snapshotBase64 = event.snapshotBase64,
+                    visionSummary = visionEngine.visionState.value.toPromptSummary(),
+                    gestureLabel = event.gesture.displayLabel,
+                    activeAssistant = persona
+                )
+            } else {
+                null
+            } ?: BodyMotionAnalyzer.buildQuickReactionLine(event.gesture, event.framing)
+
+            _visionReactionBanner.value = reactionText
+            _currentAiReply.value = reactionText
+            appendTurn(
+                isUser = false,
+                text = reactionText,
+                assistant = persona,
+                actionType = "VISION_REACTION"
+            )
+            speakAssistantResponse(reactionText)
+        }
+    }
+
+    fun setVisionEnabled(enabled: Boolean) {
+        startVisionReactionCollectorIfNeeded()
+        if (enabled) {
+            if (!visionEngine.hasCameraPermission()) {
+                _isVisionEnabled.value = false
+                _currentAiReply.value = "Live Vision ke liye Camera permission allow karein."
+                return
+            }
+            _isVisionEnabled.value = true
+            visionEngine.start(frontCamera = visionEngine.visionState.value.isFrontCamera)
+            _currentAiReply.value = "Live Vision ON! Main aapka face aur body motion dekh sakti hoon."
+        } else {
+            _isVisionEnabled.value = false
+            _visionReactionBanner.value = null
+            visionEngine.stop()
+        }
+    }
+
+    fun toggleVisionCameraFacing() {
+        visionEngine.flipCamera()
+    }
+
+    fun setVisionAutoReactionEnabled(enabled: Boolean) {
+        prefs.setVisionAutoReactionEnabled(enabled)
+        _isVisionAutoReactionEnabled.value = enabled
+    }
+
+    /**
+     * Self-healing background watchdog: guarantees that once the user arms MYRAA/JARVIS,
+     * completing a background task, experiencing silence, or hitting a transient OS error
+     * will NEVER leave the assistant dead until the app is reopened.
+     */
+    private fun startBackgroundWatchdogIfNeeded() {
+        if (watchdogJob?.isActive == true) return
+        watchdogJob = coordinatorScope.launch {
+            while (isMicArmedByUser || _isSessionActive.value || _isWakeWordEnabled.value) {
+                delay(3_500L)
+                if (!isMicArmedByUser && !_isSessionActive.value && !_isWakeWordEnabled.value) break
+                if (isProcessingCommand || _isEnrollingBossVoice.value || _isListeningPaused.value) continue
+                val state = companionState.value
+                if (state == CompanionState.THINKING || state == CompanionState.TALKING) continue
+
+                if (_isSessionActive.value) {
+                    if (!voiceManager.isCaptureAlive() && !voiceManager.isSingleCaptureActive()) {
+                        Log.i("MyraaCoordinator", "Watchdog recovering continuous mic listener")
+                        voiceManager.resumeListening()
+                    }
+                } else if (_isWakeWordEnabled.value && isMicArmedByUser) {
+                    if (!voiceManager.isSingleCaptureActive() &&
+                        (!wakeWordManager.isStandbyArmed() || (!wakeWordManager.isListeningStandby.value && state != CompanionState.LISTENING))
+                    ) {
+                        Log.i("MyraaCoordinator", "Watchdog recovering wake-word standby")
+                        wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
+                        wakeWordManager.startStandby(_activeAssistant.value)
+                    }
+                }
+            }
+        }
+    }
+
+    fun ensureBackgroundServiceAlive() {
+        if (_isSessionActive.value && !_isListeningPaused.value) {
+            isMicArmedByUser = true
+            startBackgroundWatchdogIfNeeded()
+            if (!voiceManager.isCaptureAlive()) {
+                voiceManager.resumeListening()
+            }
+        } else if (isMicArmedByUser && _isWakeWordEnabled.value) {
+            startBackgroundWatchdogIfNeeded()
+            wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
+            wakeWordManager.startStandby(_activeAssistant.value)
+        }
+    }
+
+    private fun ensureMicContinuityAfterTask() {
+        if (_isSessionActive.value && !_isListeningPaused.value) {
+            voiceManager.resumeListeningAfterSpeech()
+            startBackgroundWatchdogIfNeeded()
+        } else if (isMicArmedByUser && _isWakeWordEnabled.value) {
+            voiceManager.setCompanionState(CompanionState.IDLE)
+            wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
+            wakeWordManager.startStandby(_activeAssistant.value)
+            startBackgroundWatchdogIfNeeded()
+        } else {
+            voiceManager.setCompanionState(CompanionState.IDLE)
+        }
     }
 
     private suspend fun getPromptMemoryContextFast(): String {
@@ -419,12 +585,15 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         playReadyChime()
 
         // Activate listening animation, speak confirmation, then open direct command capture
+        // (and after command completes, ensureMicContinuityAfterTask re-arms wake standby!)
         voiceManager.setCompanionState(CompanionState.LISTENING)
         speakAssistantResponse(wakeAck, onComplete = {
-            if (!_isSessionActive.value) {
-                startPushToTalk("Myraa listening — speak your command...")
-            } else if (_isListeningPaused.value) {
+            if (_isSessionActive.value && _isListeningPaused.value) {
                 resumeListening()
+            } else if (!_isSessionActive.value) {
+                startPushToTalk("Myraa listening — speak your command...")
+            } else {
+                voiceManager.resumeListeningAfterSpeech()
             }
         })
     }
@@ -434,16 +603,26 @@ class MyraaSessionCoordinator private constructor(context: Context) {
     fun setWakeWordEnabled(enabled: Boolean) {
         prefs.setWakeWordEnabled(enabled)
         _isWakeWordEnabled.value = enabled
+        if (enabled) {
+            isMicArmedByUser = true
+            startBackgroundWatchdogIfNeeded()
+        } else if (!_isSessionActive.value) {
+            isMicArmedByUser = false
+        }
         syncWakeWordStandbyState()
     }
 
     fun syncWakeWordStandbyState() {
-        val shouldStandby = _isWakeWordEnabled.value &&
+        val state = voiceManager.companionState.value
+        val shouldStandby = isMicArmedByUser &&
+            _isWakeWordEnabled.value &&
             !_isSessionActive.value &&
-            voiceManager.companionState.value == CompanionState.IDLE
+            (state == CompanionState.IDLE || state == CompanionState.ERROR)
         if (shouldStandby) {
+            wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
             wakeWordManager.startStandby(_activeAssistant.value)
-        } else if (!_isWakeWordEnabled.value) {
+            startBackgroundWatchdogIfNeeded()
+        } else if (!_isWakeWordEnabled.value || !isMicArmedByUser) {
             wakeWordManager.stopStandby()
         }
     }
@@ -620,12 +799,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         lastSpokenTextForRetry = text
 
         if (_isTtsMuted.value && !forceEvenIfMuted) {
-            if (_isSessionActive.value && !_isListeningPaused.value) {
-                voiceManager.resumeListeningAfterSpeech()
-            } else {
-                voiceManager.setCompanionState(CompanionState.IDLE)
-                syncWakeWordStandbyState()
-            }
+            ensureMicContinuityAfterTask()
             onComplete?.invoke()
             return
         }
@@ -655,37 +829,35 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                     voiceManager.suspendListeningForProcessing(CompanionState.TALKING)
                 },
                 onPlaybackCompleted = {
-                    if (_isSessionActive.value && !_isListeningPaused.value) {
-                        voiceManager.resumeListeningAfterSpeech()
-                    } else {
-                        voiceManager.setCompanionState(CompanionState.IDLE)
-                    }
-                    coordinatorScope.launch {
-                        delay(120L)
-                        val micHoldingSession = _isSessionActive.value && !_isListeningPaused.value
-                        if (!micHoldingSession && _isWakeWordEnabled.value) {
-                            wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
-                            wakeWordManager.startStandby(_activeAssistant.value)
+                    if (onComplete != null) {
+                        if (_isSessionActive.value && !_isListeningPaused.value) {
+                            voiceManager.resumeListeningAfterSpeech()
+                        } else {
+                            voiceManager.setCompanionState(CompanionState.IDLE)
                         }
-                        onComplete?.invoke()
+                        coordinatorScope.launch {
+                            delay(60L)
+                            onComplete.invoke()
+                            // Ensure mic stays armed even after custom callback finishes
+                            if (!_isSessionActive.value && isMicArmedByUser && _isWakeWordEnabled.value && !voiceManager.isSingleCaptureActive()) {
+                                wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
+                                wakeWordManager.startStandby(_activeAssistant.value)
+                            }
+                        }
+                    } else {
+                        coordinatorScope.launch {
+                            delay(60L)
+                            ensureMicContinuityAfterTask()
+                        }
                     }
                 },
                 onError = { err ->
                     // Show real diagnostic error + Retry CTA for EVERY Gemini TTS failure (never fake audio)
                     _voiceOutputError.value = err
                     fleetManager.recordAgentError("mahi_voice_output", err)
-                    if (_isSessionActive.value && !_isListeningPaused.value) {
-                        voiceManager.resumeListeningAfterSpeech()
-                    } else {
-                        voiceManager.setCompanionState(CompanionState.IDLE)
-                    }
                     coordinatorScope.launch {
-                        delay(120L)
-                        val micHoldingSession = _isSessionActive.value && !_isListeningPaused.value
-                        if (!micHoldingSession && _isWakeWordEnabled.value) {
-                            wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
-                            wakeWordManager.startStandby(_activeAssistant.value)
-                        }
+                        delay(60L)
+                        ensureMicContinuityAfterTask()
                     }
                 }
             )
@@ -697,16 +869,25 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         activeSpeakJob?.cancel()
         elevenLabsClient.stopSpeaking()
         wakeWordManager.setSuppressedForOutputOrCapture(true, _activeAssistant.value)
+        isMicArmedByUser = true
         _isStartingSession.value = true
 
         coordinatorScope.launch {
             try {
+                // Fast-path: if mic permission is already granted & key is stored, activate immediately (0ms delay!)
+                val hasMic = appContext.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
+                if (hasMic && prefs.hasStoredGeminiKey()) {
+                    activateSessionAfterVerification()
+                    return@launch
+                }
+
                 val report = initVerifier.verifyAll(checkLiveConnectivity = false)
                 if (!report.canStartVoiceSession) {
+                    isMicArmedByUser = false
                     voiceManager.setCompanionState(CompanionState.ERROR)
                     _currentAiReply.value = report.buildSummaryMessage()
                     _preflightReportDialog.value = report
-                    wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
                     syncWakeWordStandbyState()
                     return@launch
                 }
@@ -717,6 +898,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
+                isMicArmedByUser = false
                 voiceManager.setCompanionState(CompanionState.ERROR)
                 _currentAiReply.value = "Initialization check failed: ${e.localizedMessage}"
             } finally {
@@ -726,9 +908,11 @@ class MyraaSessionCoordinator private constructor(context: Context) {
     }
 
     fun activateSessionAfterVerification() {
+        isMicArmedByUser = true
         _isSessionActive.value = true
         _isListeningPaused.value = false
         wakeWordManager.setSuppressedForOutputOrCapture(true, _activeAssistant.value)
+        startBackgroundWatchdogIfNeeded()
 
         coordinatorScope.launch {
             try {
@@ -782,10 +966,15 @@ class MyraaSessionCoordinator private constructor(context: Context) {
     }
 
     fun stopSession(notifyService: Boolean = true) {
+        isMicArmedByUser = false
         _isSessionActive.value = false
         _isListeningPaused.value = false
+        _isWakeWordEnabled.value = false
+        watchdogJob?.cancel()
+        watchdogJob = null
         activeSpeakJob?.cancel()
         activeSpeakJob = null
+        wakeWordManager.stopStandby()
         voiceManager.stopContinuousListening()
         elevenLabsClient.stopSpeaking()
         if (notifyService) {
@@ -795,8 +984,6 @@ class MyraaSessionCoordinator private constructor(context: Context) {
         try { DigitalMouseService.stop(appContext) } catch (_: Exception) {}
         coordinatorScope.launch {
             fleetManager.stopAllAgents()
-            wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
-            syncWakeWordStandbyState()
         }
     }
 
@@ -936,6 +1123,8 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                 val memoryContext = getPromptMemoryContextFast()
                 val conversationCtx = buildConversationContextForBrain()
                 val sharedTaskCtx = buildSharedTaskSummaryForBrain()
+                val visionFrame = if (_isVisionEnabled.value) visionEngine.latestJpegBase64.value else null
+                val visionSummary = if (_isVisionEnabled.value) visionEngine.visionState.value.toPromptSummary() else ""
 
                 val parsed = withTimeout(16_000L) {
                     geminiClient.interpretCommand(
@@ -948,6 +1137,8 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                         activeAssistant = currentPersona,
                         conversationContext = conversationCtx,
                         sharedTaskSummary = sharedTaskCtx,
+                        visionImageBase64 = visionFrame,
+                        visionContextSummary = visionSummary,
                         onModelAutoUpdated = { workingModel ->
                             if (workingModel != model) {
                                 prefs.setSelectedGeminiModel(workingModel)
@@ -971,6 +1162,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                 _currentAiReply.value = "Command process karne me error aaya: ${e.localizedMessage}"
                 if (_isSessionActive.value && !_isListeningPaused.value) {
                     voiceManager.resumeListeningAfterSpeech()
+                    startBackgroundWatchdogIfNeeded()
                 } else {
                     wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
                     syncWakeWordStandbyState()
@@ -1037,6 +1229,8 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                 val memoryContext = bossGuardDirective + getPromptMemoryContextFast()
                 val conversationCtx = buildConversationContextForBrain()
                 val sharedTaskCtx = buildSharedTaskSummaryForBrain()
+                val visionFrame = if (_isVisionEnabled.value) visionEngine.latestJpegBase64.value else null
+                val visionSummary = if (_isVisionEnabled.value) visionEngine.visionState.value.toPromptSummary() else ""
 
                 val parsed = withTimeout(16_000L) {
                     geminiClient.interpretAudioCommand(
@@ -1049,6 +1243,8 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                         activeAssistant = currentPersona,
                         conversationContext = conversationCtx,
                         sharedTaskSummary = sharedTaskCtx,
+                        visionImageBase64 = visionFrame,
+                        visionContextSummary = visionSummary,
                         onModelAutoUpdated = { workingModel ->
                             if (workingModel != model) {
                                 prefs.setSelectedGeminiModel(workingModel)
@@ -1076,6 +1272,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                 _currentAiReply.value = "Voice samajhne me error aaya: ${e.localizedMessage}"
                 if (_isSessionActive.value && !_isListeningPaused.value) {
                     voiceManager.resumeListeningAfterSpeech()
+                    startBackgroundWatchdogIfNeeded()
                 } else {
                     wakeWordManager.setSuppressedForOutputOrCapture(false, _activeAssistant.value)
                     syncWakeWordStandbyState()
@@ -1201,6 +1398,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
                         _lastExecutedAction.value = "SHOW_HISTORY"
                         _lastActionSuccess.value = true
                         _navigateToLogsEvent.tryEmit(Unit)
+                        ensureMicContinuityAfterTask()
                         return@launch
                     }
                     "BUILD_WEBSITE" -> {
@@ -1247,12 +1445,7 @@ class MyraaSessionCoordinator private constructor(context: Context) {
 
                 if (isRapidNavigationGesture) {
                     coordinatorScope.launch { elevenLabsClient.playQuickAckCue() }
-                    if (_isSessionActive.value && !_isListeningPaused.value) {
-                        voiceManager.resumeListeningAfterSpeech()
-                    } else {
-                        voiceManager.setCompanionState(CompanionState.IDLE)
-                        syncWakeWordStandbyState()
-                    }
+                    ensureMicContinuityAfterTask()
                 } else {
                     speakAssistantResponse(finalSpeech)
                 }

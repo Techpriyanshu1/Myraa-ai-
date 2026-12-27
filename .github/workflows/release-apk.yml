@@ -36,15 +36,26 @@ jobs:
             base64 -d debug.keystore.base64 > debug.keystore
           fi
 
+      - name: Configure optional Gemini API Key
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "$GEMINI_API_KEY" ]; then
+            printf 'GEMINI_API_KEY=%s\n' "$GEMINI_API_KEY" > .env
+          fi
+
       - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+        run: |
+          gradle :app:assembleDebug --no-daemon
+          mkdir -p apk
+          cp app/build/outputs/apk/debug/app-debug.apk apk/myraa-2.0.apk
 
       - name: Publish GitHub Release with APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0-build-${{ github.run_number }}
-          name: MYRAA AI Build #${{ github.run_number }}
-          body: Automated Android APK build for MYRAA AI.
-          files: app/build/outputs/apk/debug/app-debug.apk
+          tag_name: myraa-2.0-build-${{ github.run_number }}
+          name: MYRAA 2.0 (Build #${{ github.run_number }})
+          body: MYRAA 2.0 Android APK (Voice Vision, face & body motion tracking, user-controlled wake word, and self-healing background service).
+          files: apk/myraa-2.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

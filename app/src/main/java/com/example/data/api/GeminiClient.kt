@@ -381,6 +381,8 @@ class GeminiClient {
         activeAssistant: AssistantPersona = AssistantPersona.MYRAA,
         conversationContext: String = "",
         sharedTaskSummary: String = "",
+        visionImageBase64: String? = null,
+        visionContextSummary: String = "",
         onModelAutoUpdated: ((String) -> Unit)? = null
     ): ParsedCommand = withContext(Dispatchers.IO) {
         val trimmed = prompt.trim()
@@ -484,7 +486,16 @@ class GeminiClient {
 
                 try {
                     val userParts = JSONArray().apply {
-                        put(JSONObject().put("text", "$systemPrompt\n\nUser command: $trimmed"))
+                        val visionLine = if (visionContextSummary.isNotBlank()) "\n[LIVE CAMERA VISION]: $visionContextSummary" else ""
+                        put(JSONObject().put("text", "$systemPrompt$visionLine\n\nUser command: $trimmed"))
+                        if (!visionImageBase64.isNullOrBlank()) {
+                            put(JSONObject().apply {
+                                put("inlineData", JSONObject().apply {
+                                    put("mimeType", "image/jpeg")
+                                    put("data", visionImageBase64)
+                                })
+                            })
+                        }
                         if (!screenImageBase64.isNullOrBlank()) {
                             put(JSONObject().apply {
                                 put("inlineData", JSONObject().apply {
@@ -617,6 +628,8 @@ class GeminiClient {
         activeAssistant: AssistantPersona = AssistantPersona.MYRAA,
         conversationContext: String = "",
         sharedTaskSummary: String = "",
+        visionImageBase64: String? = null,
+        visionContextSummary: String = "",
         onModelAutoUpdated: ((String) -> Unit)? = null
     ): ParsedCommand = withContext(Dispatchers.IO) {
         if (audioWavBytes.size < 100) {
@@ -680,13 +693,22 @@ class GeminiClient {
 
             try {
                 val userParts = JSONArray().apply {
-                    put(JSONObject().put("text", "$systemPrompt\n\nListen to the user's voice message in the attached audio and return the JSON object."))
+                    val visionLine = if (visionContextSummary.isNotBlank()) "\n[LIVE CAMERA VISION]: $visionContextSummary" else ""
+                    put(JSONObject().put("text", "$systemPrompt$visionLine\n\nListen to the user's voice message in the attached audio and return the JSON object."))
                     put(JSONObject().apply {
                         put("inlineData", JSONObject().apply {
                             put("mimeType", "audio/wav")
                             put("data", audioBase64)
                         })
                     })
+                    if (!visionImageBase64.isNullOrBlank()) {
+                        put(JSONObject().apply {
+                            put("inlineData", JSONObject().apply {
+                                put("mimeType", "image/jpeg")
+                                put("data", visionImageBase64)
+                            })
+                        })
+                    }
                     if (!screenImageBase64.isNullOrBlank()) {
                         put(JSONObject().apply {
                             put("inlineData", JSONObject().apply {
@@ -1638,5 +1660,81 @@ class GeminiClient {
             rawPrompt = text,
             intent = "conversation"
         )
+    }
+
+    /**
+     * Generates a crisp, natural, real-time multimodal reaction when Live Vision detects
+     * a user face expression, wave, lean-in, nod, or full/half-body movement.
+     */
+    suspend fun generateVisionReaction(
+        apiKey: String,
+        preferredModel: String = AVAILABLE_MODELS.first(),
+        snapshotBase64: String?,
+        visionSummary: String,
+        gestureLabel: String,
+        activeAssistant: AssistantPersona = AssistantPersona.MYRAA
+    ): String? = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) return@withContext null
+        val model = verifiedModelByKey[cleanKey]?.takeIf { it !in RETIRED_MODELS }
+            ?: sanitizePreferredModel(preferredModel)
+
+        val personaTone = if (activeAssistant == AssistantPersona.JARVIS) {
+            "You are JARVIS — crisp, observant, lightly witty."
+        } else {
+            "You are MYRAA AI — warm, expressive, playful Indian companion."
+        }
+        val prompt = "$personaTone You just saw the user live on camera ($visionSummary; event: $gestureLabel). " +
+            "Give ONE natural short reaction sentence (max 14 words, plain Hindi/Hinglish/English, no emojis/markdown) commenting on what you actually see or their movement."
+
+        val userParts = JSONArray().apply {
+            put(JSONObject().put("text", prompt))
+            if (!snapshotBase64.isNullOrBlank()) {
+                put(JSONObject().apply {
+                    put("inlineData", JSONObject().apply {
+                        put("mimeType", "image/jpeg")
+                        put("data", snapshotBase64)
+                    })
+                })
+            }
+        }
+
+        return@withContext try {
+            val (code, rawBody, _) = executeGenerateRequest(model, cleanKey) { includeThinking ->
+                JSONObject().apply {
+                    put("contents", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("role", "user")
+                            put("parts", userParts)
+                        })
+                    })
+                    put("generationConfig", JSONObject().apply {
+                        put("temperature", 0.65)
+                        put("maxOutputTokens", 80)
+                        if (includeThinking) {
+                            buildThinkingConfig(model)?.let { put("thinkingConfig", it) }
+                        }
+                    })
+                }
+            }
+            if (code in 200..299 && rawBody.isNotBlank()) {
+                val root = JSONObject(rawBody)
+                val parts = root.optJSONArray("candidates")?.optJSONObject(0)
+                    ?.optJSONObject("content")?.optJSONArray("parts")
+                val text = buildString {
+                    if (parts != null) {
+                        for (i in 0 until parts.length()) {
+                            val p = parts.optJSONObject(i) ?: continue
+                            if (!p.optBoolean("thought", false)) append(p.optString("text", ""))
+                        }
+                    }
+                }.trim()
+                cleanSpeechText(text).takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 }

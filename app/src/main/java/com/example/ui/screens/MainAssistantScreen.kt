@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -71,6 +73,8 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -132,12 +136,13 @@ import com.example.ui.components.InitializationDiagnosticsDialog
 import com.example.ui.components.InstalledAppsDialog
 import com.example.ui.components.MyraaBrandIcon
 import com.example.ui.components.TtsDiagnosticPanel
+import com.example.ui.components.VisionHudCard
 import com.example.voice.CompanionState
 import com.example.voice.MyraaSessionCoordinator
 import kotlinx.coroutines.launch
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MainAssistantScreen(
     onNavigateToLogs: () -> Unit,
@@ -185,6 +190,9 @@ fun MainAssistantScreen(
     val isWakeWordEnabled by coordinator.isWakeWordEnabled.collectAsState()
     val isListeningForWakeWord by coordinator.isListeningForWakeWord.collectAsState()
     val wakeWordStatus by coordinator.wakeWordStatus.collectAsState()
+    val isVisionEnabled by coordinator.isVisionEnabled.collectAsState()
+    val isVisionAutoReactionEnabled by coordinator.isVisionAutoReactionEnabled.collectAsState()
+    val visionState by coordinator.visionState.collectAsState()
     val ttsDiagnostics by coordinator.ttsDiagnostics.collectAsState()
     val speechAmplitude by coordinator.speechAmplitude.collectAsState()
 
@@ -234,6 +242,18 @@ fun MainAssistantScreen(
     ) { granted ->
         if (granted) {
             coordinator.enrollBossVoiceSample()
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            coordinator.setVisionEnabled(true)
+        } else {
+            coordinator.setErrorMessage(
+                "Camera permission zaroori hai taaki MYRAA aapka face aur body motion dekh sake."
+            )
         }
     }
 
@@ -724,6 +744,17 @@ fun MainAssistantScreen(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
+                    // Real-Time Front/Rear Camera Face + Half/Full-Body Vision HUD
+                    AnimatedVisibility(visible = isVisionEnabled) {
+                        VisionHudCard(
+                            visionState = visionState,
+                            visionEngine = coordinator.visionEngine,
+                            onFlipCamera = { coordinator.toggleVisionCameraFacing() },
+                            onCloseVision = { coordinator.setVisionEnabled(false) },
+                            modifier = Modifier.padding(bottom = 10.dp)
+                        )
+                    }
+
                     // Large Animated Dual Assistant Stage (MYRAA <-> JARVIS)
                     DualAssistantStage(
                         activeAssistant = activeAssistant,
@@ -734,7 +765,13 @@ fun MainAssistantScreen(
                         speechAmplitude = speechAmplitude,
                         switchBanner = assistantSwitchBanner,
                         isListeningForWakeWord = isListeningForWakeWord,
-                        onAvatarTapFinishSpeech = { coordinator.finishUtteranceNow() }
+                        onAvatarTapFinishSpeech = {
+                            if (companionState == CompanionState.TALKING) {
+                                coordinator.startPushToTalk("Barge-in listening...")
+                            } else {
+                                coordinator.finishUtteranceNow()
+                            }
+                        }
                     )
 
                     Spacer(modifier = Modifier.height(12.dp))
@@ -852,36 +889,94 @@ fun MainAssistantScreen(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    // Wake-Word "Hey Myraa" Toggle Pill
-                    FilterChip(
-                        selected = isWakeWordEnabled,
-                        onClick = {
-                            if (!isWakeWordEnabled) {
-                                val hasMic = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-                                    PackageManager.PERMISSION_GRANTED
-                                if (hasMic) {
-                                    coordinator.setWakeWordEnabled(true)
+                    // Wake-Word "Hey Myraa" + Live Vision (Face & Body Motion) Toggle Chips
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        FilterChip(
+                            selected = isWakeWordEnabled,
+                            onClick = {
+                                if (!isWakeWordEnabled) {
+                                    val hasMic = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                                        PackageManager.PERMISSION_GRANTED
+                                    if (hasMic) {
+                                        coordinator.setWakeWordEnabled(true)
+                                    } else {
+                                        pendingActionAfterMicGrant = "wake"
+                                        micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
                                 } else {
-                                    pendingActionAfterMicGrant = "wake"
-                                    micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    coordinator.setWakeWordEnabled(false)
                                 }
-                            } else {
-                                coordinator.setWakeWordEnabled(false)
-                            }
-                        },
-                        leadingIcon = {
-                            Icon(Icons.Default.Hearing, contentDescription = null, modifier = Modifier.size(16.dp))
-                        },
-                        label = {
-                            Text(
-                                text = if (isWakeWordEnabled) "\"Hey Myraa\" Wake: ON ($wakeWordStatus)" else "\"Hey Myraa\" Wake: OFF",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelSmall
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Default.Hearing, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = {
+                                Text(
+                                    text = if (isWakeWordEnabled) "Wake ON: $wakeWordStatus" else "Wake: OFF",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            },
+                            modifier = Modifier.testTag("wake_word_toggle_chip")
+                        )
+
+                        FilterChip(
+                            selected = isVisionEnabled,
+                            onClick = {
+                                if (!isVisionEnabled) {
+                                    val hasCam = context.checkSelfPermission(Manifest.permission.CAMERA) ==
+                                        PackageManager.PERMISSION_GRANTED
+                                    if (hasCam) {
+                                        coordinator.setVisionEnabled(true)
+                                    } else {
+                                        cameraLauncher.launch(Manifest.permission.CAMERA)
+                                    }
+                                } else {
+                                    coordinator.setVisionEnabled(false)
+                                }
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (isVisionEnabled) Icons.Default.Videocam else Icons.Default.VideocamOff,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = if (isVisionEnabled) "Vision: ON" else "Vision: OFF",
+                                    maxLines = 1,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            },
+                            modifier = Modifier.testTag("vision_toggle_chip")
+                        )
+
+                        if (isVisionEnabled) {
+                            FilterChip(
+                                selected = isVisionAutoReactionEnabled,
+                                onClick = {
+                                    coordinator.setVisionAutoReactionEnabled(!isVisionAutoReactionEnabled)
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
+                                },
+                                label = {
+                                    Text(
+                                        text = if (isVisionAutoReactionEnabled) "Auto-React: ON" else "Auto-React: OFF",
+                                        maxLines = 1,
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                modifier = Modifier.testTag("vision_auto_react_chip")
                             )
-                        },
-                        modifier = Modifier.testTag("wake_word_toggle_chip")
-                    )
+                        }
+                    }
                 }
             }
 

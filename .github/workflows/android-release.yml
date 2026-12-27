@@ -47,10 +47,12 @@ jobs:
           else
             gradle :app:assembleDebug
           fi
+          mkdir -p apk
+          cp app/build/outputs/apk/debug/app-debug.apk apk/myraa-2.0.apk
 
-      - name: Upload Debug APK Artifact (No Tag Created)
+      - name: Upload MYRAA 2.0 APK Artifact (No Tag Created)
         uses: actions/upload-artifact@v4
         with:
-          name: myraa-ai-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: myraa-2.0-apk
+          path: apk/myraa-2.0.apk
           retention-days: 30

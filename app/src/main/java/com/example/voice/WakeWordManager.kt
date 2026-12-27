@@ -87,9 +87,11 @@ class WakeWordManager(
         }
         isStandbyRequested = true
         if (!isSuppressedForTtsOrDirectMic) {
-            scheduleStartListening(150L)
+            scheduleStartListening(60L)
         }
     }
+
+    fun isStandbyArmed(): Boolean = isStandbyRequested
 
     fun stopStandby() {
         isStandbyRequested = false
@@ -111,7 +113,7 @@ class WakeWordManager(
                 _isListeningStandby.value = false
             }
         } else if (isStandbyRequested) {
-            scheduleStartListening(280L)
+            scheduleStartListening(80L)
         }
     }
 
@@ -164,10 +166,19 @@ class WakeWordManager(
                                 _standbyStatus.value = "Mic permission required"
                                 return
                             }
-                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 900L
-                            else -> 500L
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                                destroyRecognizerInternal()
+                                420L
+                            }
+                            SpeechRecognizer.ERROR_CLIENT, SpeechRecognizer.ERROR_AUDIO -> {
+                                destroyRecognizerInternal()
+                                320L
+                            }
+                            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 120L
+                            else -> 260L
                         }
                         if (isStandbyRequested && !isSuppressedForTtsOrDirectMic) {
+                            _standbyStatus.value = "Armed — waiting for \"Hey Myraa\""
                             scheduleStartListening(backoff)
                         }
                     }
@@ -210,7 +221,7 @@ class WakeWordManager(
             }
         }
         if (restartIfNoMatch && isStandbyRequested && !isSuppressedForTtsOrDirectMic) {
-            scheduleStartListening(250L)
+            scheduleStartListening(90L)
         }
     }
 

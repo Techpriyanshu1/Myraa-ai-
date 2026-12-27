@@ -129,6 +129,7 @@ class ContinuousVoiceService : Service() {
                 } catch (e: Exception) {
                     Log.w("ContinuousVoiceService", "Foreground microphone start fallback", e)
                 }
+                coordinator.ensureBackgroundServiceAlive()
                 return START_STICKY
             }
         }

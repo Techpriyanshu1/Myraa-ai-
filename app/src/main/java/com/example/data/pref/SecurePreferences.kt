@@ -238,11 +238,19 @@ class SecurePreferences(private val context: Context) {
     }
 
     fun isWakeWordEnabled(): Boolean {
-        return prefs.getBoolean("wake_word_hey_myraa_enabled", true)
+        return prefs.getBoolean("wake_word_hey_myraa_enabled", false)
     }
 
     fun setWakeWordEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("wake_word_hey_myraa_enabled", enabled).apply()
+    }
+
+    fun isVisionAutoReactionEnabled(): Boolean {
+        return prefs.getBoolean("vision_auto_reaction_enabled", true)
+    }
+
+    fun setVisionAutoReactionEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("vision_auto_reaction_enabled", enabled).apply()
     }
 
     fun getSpeechSpeed(): Float {

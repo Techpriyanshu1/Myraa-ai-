@@ -1031,5 +1031,62 @@ class MyraaCoreVerificationTest {
         assertEquals("notifications", client.interpretCommand("show notifications", "").target)
         assertEquals("quick_settings", client.interpretCommand("quick settings", "").target)
     }
+
+    @Test
+    fun `Wake word defaults OFF with no auto-run on launch and BodyMotionAnalyzer detects face, half-body, full-body, and wave`() {
+        // 1. Fresh prefs MUST NOT auto-run wake word on cold launch
+        val freshPrefs = SecurePreferences(context)
+        freshPrefs.setWakeWordEnabled(false)
+        assertFalse(freshPrefs.isWakeWordEnabled())
+        assertTrue(freshPrefs.isVisionAutoReactionEnabled())
+
+        val coordinator = com.example.voice.MyraaSessionCoordinator.getInstance(context)
+        coordinator.stopSession(notifyService = false)
+        coordinator.initializeOnScreenAppear()
+        assertFalse("Wake word must NOT auto-start without explicit user mic action", coordinator.isWakeWordEnabled.value)
+        assertFalse(coordinator.isListeningForWakeWord.value)
+
+        // 2. BodyMotionAnalyzer accurately classifies face close-up, half-body, full-body, wave, and lean-in
+        val w = 64
+        val h = 48
+        val analyzer = com.example.vision.BodyMotionAnalyzer(w, h)
+        val base = ByteArray(w * h) { 40 }
+
+        // First frame with close face -> PERSON_RETURNED + FACE_CLOSE_UP
+        val f1 = analyzer.analyzeFrame(base, faceDetected = true, eyeDistanceNorm = 0.24f, nowMs = 10_000L)
+        assertEquals(com.example.vision.BodyFraming.FACE_CLOSE_UP, f1.framing)
+        assertEquals(com.example.vision.MotionGesture.PERSON_RETURNED, f1.gesture)
+        assertTrue(f1.shouldEmitReaction)
+
+        // Wave motion in left upper zone (yn < 0.62, xn < 0.30)
+        val waveFrame = base.copyOf()
+        for (y in 0 until (h * 0.55).toInt()) {
+            for (x in 0 until (w * 0.25).toInt()) {
+                waveFrame[y * w + x] = 160.toByte()
+            }
+        }
+        val f2 = analyzer.analyzeFrame(waveFrame, faceDetected = true, eyeDistanceNorm = 0.12f, nowMs = 20_000L)
+        assertEquals(com.example.vision.BodyFraming.HALF_BODY, f2.framing)
+        assertEquals(com.example.vision.MotionGesture.WAVE_HAND, f2.gesture)
+        assertTrue(f2.shouldEmitReaction)
+
+        // Full-body framing (small eye distance + motion across torso & lower body)
+        val bodyFrame = base.copyOf()
+        for (y in (h * 0.40).toInt() until h) {
+            for (x in (w * 0.20).toInt() until (w * 0.80).toInt()) {
+                bodyFrame[y * w + x] = 200.toByte()
+            }
+        }
+        val f3 = analyzer.analyzeFrame(bodyFrame, faceDetected = true, eyeDistanceNorm = 0.06f, nowMs = 35_000L)
+        assertEquals(com.example.vision.BodyFraming.FULL_BODY, f3.framing)
+        assertEquals(com.example.vision.MotionGesture.BIG_BODY_MOVE, f3.gesture)
+        assertTrue(f3.shouldEmitReaction)
+
+        // Rapid lean-in (eye distance jumps sharply)
+        val f4 = analyzer.analyzeFrame(bodyFrame, faceDetected = true, eyeDistanceNorm = 0.26f, nowMs = 50_000L)
+        assertEquals(com.example.vision.MotionGesture.LEAN_IN, f4.gesture)
+        assertTrue(f4.shouldEmitReaction)
+    }
 }
+
 

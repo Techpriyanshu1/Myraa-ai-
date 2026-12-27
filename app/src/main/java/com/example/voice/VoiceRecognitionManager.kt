@@ -74,10 +74,10 @@ class VoiceRecognitionManager(
         private const val BITS_PER_SAMPLE = 16
         private const val CHUNK_SHORTS = 512 // 32ms per chunk at 16kHz for ultra-snappy VAD
         private const val PRE_ROLL_CHUNKS = 9 // ~288ms pre-roll so first syllable is never clipped
-        private const val WARMUP_CHUNKS = 3 // ~96ms ambient noise-floor calibration
+        private const val WARMUP_CHUNKS = 2 // ~64ms ambient noise-floor calibration
         private const val ZERO_MIC_FALLBACK_CHUNKS = 36 // ~1.15s dead digital-zero detector
-        private const val SILENCE_END_MS = 320L
-        private const val MIN_SPEECH_MS = 180L
+        private const val SILENCE_END_MS = 280L
+        private const val MIN_SPEECH_MS = 160L
         private const val MAX_UTTERANCE_MS = 12000L
         private const val IDLE_WINDOW_MS = 20000L
         private const val MIN_FORCED_BYTES = 4800 // ~150ms
@@ -149,6 +149,10 @@ class VoiceRecognitionManager(
         _errorMessage.value = null
         launchCaptureLoop()
     }
+
+    fun isCaptureAlive(): Boolean = captureJob?.isActive == true
+
+    fun isSingleCaptureActive(): Boolean = isSingleCaptureMode
 
     /**
      * Captures a single voice utterance (Push-to-Talk or post-"Hey Myraa" wake capture),
@@ -498,8 +502,17 @@ class VoiceRecognitionManager(
             releaseAudioRecordSafely(recorder)
             if (activeAudioRecord == recorder) activeAudioRecord = null
             _rmsLevel.value = 0f
-            _errorMessage.value = "Direct voice capture error: ${e.localizedMessage ?: "Mic unavailable"}"
-            _companionState.value = CompanionState.ERROR
+            if (isSessionActive && !isPaused && hasMicPermission()) {
+                // Transient hardware/focus glitch — self-heal automatically instead of dying permanently
+                _lastRecognizedText.value = "Reconnecting microphone..."
+                kotlinx.coroutines.delay(350L)
+                if (isSessionActive && !isPaused && hasMicPermission()) {
+                    launchCaptureLoop(preferStandardMicSource = !preferStandardMicSource)
+                }
+            } else {
+                _errorMessage.value = "Direct voice capture error: ${e.localizedMessage ?: "Mic unavailable"}"
+                _companionState.value = CompanionState.ERROR
+            }
         }
     }
 
